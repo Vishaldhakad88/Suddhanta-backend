@@ -1,0 +1,76 @@
+export const ROLES = {
+  SUPER_ADMIN: 'SUPER_ADMIN',
+  PLANT_ADMIN: 'PLANT_ADMIN',
+  PLANT_STAFF: 'PLANT_STAFF',
+  SHOP_ADMIN: 'SHOP_ADMIN',
+  SHOP_STAFF: 'SHOP_STAFF',
+  DELIVERY_BOY: 'DELIVERY_BOY',
+  CUSTOMER: 'CUSTOMER',
+} as const;
+
+export type UserRole = (typeof ROLES)[keyof typeof ROLES];
+
+export const PRODUCT_UNITS = [
+  'Litre',
+  'Millilitre',
+  'Kilogram',
+  'Gram',
+  'Piece',
+  'Packet',
+  'Box',
+] as const;
+
+export type ProductUnit = (typeof PRODUCT_UNITS)[number];
+
+export const LOCATION_TYPES = {
+  PLANT: 'PLANT',
+  SHOP: 'SHOP',
+  HEAD_OFFICE: 'HEAD_OFFICE',
+} as const;
+
+export const GALA_TYPES = {
+  CASH_GALA: 'CASH_GALA',
+  ONLINE_GALA: 'ONLINE_GALA',
+} as const;
+
+export const ORDER_STATUS = {
+  PLACED: 'PLACED',
+  ASSIGNED: 'ASSIGNED',
+  ACCEPTED: 'ACCEPTED',
+  PREPARING: 'PREPARING',
+  READY_FOR_PICKUP: 'READY_FOR_PICKUP',
+  OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
+  DELIVERED: 'DELIVERED',
+  COMPLETED: 'COMPLETED',
+  CANCELLED: 'CANCELLED',
+  REJECTED: 'REJECTED',
+} as const;
+
+export const ORDER_PAYMENT_STATUS = {
+  UNPAID: 'UNPAID',
+  PENDING: 'PENDING',
+  SUBMITTED: 'SUBMITTED',
+  VERIFIED: 'VERIFIED',
+  PAID: 'PAID',
+  REJECTED: 'REJECTED',
+  REFUNDED: 'REFUNDED',
+} as const;
+
+export const DELIVERY_STATUS = {
+  ASSIGNED: 'ASSIGNED',
+  ACCEPTED: 'ACCEPTED',
+  PICKED_UP: 'PICKED_UP',
+  OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
+  DELIVERED: 'DELIVERED',
+  FAILED: 'FAILED',
+  RETURNED: 'RETURNED',
+} as const;
+
+export const TRANSFER_STATUS = {
+  DRAFT: 'DRAFT',
+  DISPATCHED: 'DISPATCHED',
+  PARTIAL_RECEIVED: 'PARTIAL_RECEIVED',
+  RECEIVED: 'RECEIVED',
+  REJECTED: 'REJECTED',
+  CANCELLED: 'CANCELLED',
+} as const;
