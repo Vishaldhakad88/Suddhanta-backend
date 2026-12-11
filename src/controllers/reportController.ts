@@ -11,6 +11,7 @@ import {
   Order,
   OrderItem,
   Plant,
+  Product,
   Production,
   Purchase,
   Sale,
@@ -524,6 +525,203 @@ export async function exportReportFile(req: Request, res: Response, next: NextFu
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename=suddhanta-sales-report.xlsx');
     return res.send(Buffer.from(buf));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getProductProfitabilityReport(req: Request, res: Response, next: NextFunction) {
+  try {
+    const orgId = new mongoose.Types.ObjectId(req.scope!.organizationId);
+    const { start, end } = getDateRange(req.query);
+    const shopId =
+      req.user!.role === ROLES.SHOP_ADMIN || req.user!.role === ROLES.SHOP_STAFF
+        ? new mongoose.Types.ObjectId(req.scope!.shopId!)
+        : req.query.shopId
+        ? new mongoose.Types.ObjectId(String(req.query.shopId))
+        : null;
+
+    const [catalogProducts, prodAgg, counterAgg, onlineAgg] = await Promise.all([
+      Product.find({ organizationId: orgId, isDeleted: false })
+        .select('name sku unit purchasePrice defaultSellingPrice')
+        .lean(),
+      Production.aggregate([
+        {
+          $match: {
+            organizationId: orgId,
+            status: 'COMPLETED',
+            productionDate: { $gte: start, $lte: end },
+          },
+        },
+        {
+          $group: {
+            _id: '$productId',
+            milkUsedLitres: { $sum: '$inputMilkLitres' },
+            producedQty: { $sum: '$outputQuantity' },
+            wastageQty: { $sum: '$wastageQuantity' },
+            productionCost: { $sum: '$productionCost' },
+          },
+        },
+      ]),
+      SaleItem.aggregate([
+        {
+          $match: {
+            organizationId: orgId,
+            ...(shopId ? { shopId } : {}),
+            createdAt: { $gte: start, $lte: end },
+          },
+        },
+        {
+          $lookup: {
+            from: 'sales',
+            localField: 'saleId',
+            foreignField: '_id',
+            as: 'sale',
+          },
+        },
+        { $unwind: '$sale' },
+        { $match: { 'sale.status': 'COMPLETED' } },
+        {
+          $group: {
+            _id: '$productId',
+            counterQty: { $sum: '$quantity' },
+            counterRevenue: { $sum: '$totalAmount' },
+          },
+        },
+      ]),
+      OrderItem.aggregate([
+        {
+          $match: {
+            organizationId: orgId,
+            createdAt: { $gte: start, $lte: end },
+          },
+        },
+        {
+          $lookup: {
+            from: 'orders',
+            localField: 'orderId',
+            foreignField: '_id',
+            as: 'order',
+          },
+        },
+        { $unwind: '$order' },
+        {
+          $match: {
+            'order.orderStatus': { $nin: [ORDER_STATUS.CANCELLED, ORDER_STATUS.REJECTED] },
+            ...(shopId ? { 'order.assignedShopId': shopId } : {}),
+          },
+        },
+        {
+          $group: {
+            _id: '$productId',
+            onlineQty: { $sum: '$quantity' },
+            onlineRevenue: { $sum: '$totalAmount' },
+          },
+        },
+      ]),
+    ]);
+
+    const prodMap = new Map(prodAgg.map((r) => [String(r._id), r]));
+    const counterMap = new Map(counterAgg.map((r) => [String(r._id), r]));
+    const onlineMap = new Map(onlineAgg.map((r) => [String(r._id), r]));
+
+    const rows = catalogProducts
+      .map((p) => {
+        const pid = String(p._id);
+        const pr = prodMap.get(pid);
+        const cs = counterMap.get(pid);
+        const os = onlineMap.get(pid);
+
+        const milkUsedLitres = Number((pr?.milkUsedLitres || 0).toFixed(2));
+        const producedQty = Number((pr?.producedQty || 0).toFixed(2));
+        const wastageQty = Number((pr?.wastageQty || 0).toFixed(2));
+        const totalProductionCost = Number((pr?.productionCost || 0).toFixed(2));
+
+        const counterQty = Number((cs?.counterQty || 0).toFixed(2));
+        const counterRevenue = Number((cs?.counterRevenue || 0).toFixed(2));
+        const onlineQty = Number((os?.onlineQty || 0).toFixed(2));
+        const onlineRevenue = Number((os?.onlineRevenue || 0).toFixed(2));
+
+        const totalSoldQty = Number((counterQty + onlineQty).toFixed(2));
+        const totalRevenue = Number((counterRevenue + onlineRevenue).toFixed(2));
+
+        const hasProductionCost = producedQty > 0 && totalProductionCost > 0;
+        const unitCost = hasProductionCost
+          ? Number((totalProductionCost / producedQty).toFixed(2))
+          : p.purchasePrice;
+        const costSource = hasProductionCost ? 'PRODUCTION' : 'CATALOG';
+
+        const totalCostOfSold = Number((totalSoldQty * unitCost).toFixed(2));
+        const grossProfit = Number((totalRevenue - totalCostOfSold).toFixed(2));
+        const marginPercent =
+          totalRevenue > 0 ? Number(((grossProfit / totalRevenue) * 100).toFixed(1)) : 0;
+
+        const revenuePerLitreMilk =
+          milkUsedLitres > 0 ? Number((totalRevenue / milkUsedLitres).toFixed(2)) : null;
+        const profitPerLitreMilk =
+          milkUsedLitres > 0 ? Number((grossProfit / milkUsedLitres).toFixed(2)) : null;
+
+        return {
+          productId: pid,
+          name: p.name,
+          sku: p.sku,
+          unit: p.unit,
+          sellingPrice: p.defaultSellingPrice,
+          unitCost,
+          costSource,
+          milkUsedLitres,
+          producedQty,
+          wastageQty,
+          totalProductionCost,
+          counterQty,
+          onlineQty,
+          totalSoldQty,
+          counterRevenue,
+          onlineRevenue,
+          totalRevenue,
+          totalCostOfSold,
+          grossProfit,
+          marginPercent,
+          revenuePerLitreMilk,
+          profitPerLitreMilk,
+        };
+      })
+      .filter((r) => r.producedQty > 0 || r.totalSoldQty > 0)
+      .sort((a, b) => b.grossProfit - a.grossProfit);
+
+    const soldRows = rows.filter((r) => r.totalSoldQty > 0);
+    const highestProfitProduct =
+      soldRows.length > 0 ? [...soldRows].sort((a, b) => b.grossProfit - a.grossProfit)[0] : null;
+    const highestMarginProduct =
+      soldRows.length > 0 ? [...soldRows].sort((a, b) => b.marginPercent - a.marginPercent)[0] : null;
+    const highestRevenueProduct =
+      soldRows.length > 0 ? [...soldRows].sort((a, b) => b.totalRevenue - a.totalRevenue)[0] : null;
+
+    const totalMilkAllocatedLitres = Number(
+      rows.reduce((s, r) => s + r.milkUsedLitres, 0).toFixed(2)
+    );
+    const totalProductRevenue = Number(rows.reduce((s, r) => s + r.totalRevenue, 0).toFixed(2));
+    const totalProductCost = Number(rows.reduce((s, r) => s + r.totalCostOfSold, 0).toFixed(2));
+    const totalGrossProfit = Number((totalProductRevenue - totalProductCost).toFixed(2));
+    const overallMarginPercent =
+      totalProductRevenue > 0
+        ? Number(((totalGrossProfit / totalProductRevenue) * 100).toFixed(1))
+        : 0;
+
+    return sendSuccess(res, {
+      period: { start, end },
+      summary: {
+        totalMilkAllocatedLitres,
+        totalProductRevenue,
+        totalProductCost,
+        totalGrossProfit,
+        overallMarginPercent,
+        highestProfitProduct,
+        highestMarginProduct,
+        highestRevenueProduct,
+      },
+      products: rows,
+    });
   } catch (err) {
     next(err);
   }

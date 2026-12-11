@@ -496,7 +496,12 @@ async function runAcceptanceTests() {
   const combinedReport = await api('GET', '/reports/summary', adminToken);
   assert.equal(combinedReport.status, 200);
   assert.ok(combinedReport.json.data.salesSummary.totalRevenue > 0);
-  console.log('PASS TEST 22: Super Admin combined reports and real-time KPIs verified');
+  const marginReport = await api<any>('GET', '/reports/product-margin', adminToken);
+  assert.equal(marginReport.status, 200);
+  assert.ok(marginReport.json.data.products.length >= 2);
+  assert.ok(marginReport.json.data.summary.totalGrossProfit > 0);
+  assert.ok(marginReport.json.data.summary.highestMarginProduct?.marginPercent > 0);
+  console.log('PASS TEST 22: Super Admin combined reports, product margin & real-time KPIs verified');
 
   console.log('\nALL ACCEPTANCE TESTS (TESTS 1-22) PASSED SUCCESSFULLY!\n');
 

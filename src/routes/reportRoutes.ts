@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   exportReportFile,
   getComprehensiveReport,
+  getProductProfitabilityReport,
   getShopDashboard,
   getSuperAdminDashboard,
 } from '../controllers/reportController';
@@ -21,6 +22,11 @@ router.get(
   '/summary',
   authorizeRoles(ROLES.SUPER_ADMIN, ROLES.SHOP_ADMIN, ROLES.SHOP_STAFF),
   getComprehensiveReport
+);
+router.get(
+  '/product-margin',
+  authorizeRoles(ROLES.SUPER_ADMIN, ROLES.SHOP_ADMIN, ROLES.SHOP_STAFF),
+  getProductProfitabilityReport
 );
 router.get(
   '/export',
