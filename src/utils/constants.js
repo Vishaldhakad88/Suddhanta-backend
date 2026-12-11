@@ -1,0 +1,68 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.TRANSFER_STATUS = exports.DELIVERY_STATUS = exports.ORDER_PAYMENT_STATUS = exports.ORDER_STATUS = exports.GALA_TYPES = exports.LOCATION_TYPES = exports.PRODUCT_UNITS = exports.ROLES = void 0;
+exports.ROLES = {
+    SUPER_ADMIN: 'SUPER_ADMIN',
+    PLANT_ADMIN: 'PLANT_ADMIN',
+    PLANT_STAFF: 'PLANT_STAFF',
+    SHOP_ADMIN: 'SHOP_ADMIN',
+    SHOP_STAFF: 'SHOP_STAFF',
+    DELIVERY_BOY: 'DELIVERY_BOY',
+    CUSTOMER: 'CUSTOMER',
+};
+exports.PRODUCT_UNITS = [
+    'Litre',
+    'Millilitre',
+    'Kilogram',
+    'Gram',
+    'Piece',
+    'Packet',
+    'Box',
+];
+exports.LOCATION_TYPES = {
+    PLANT: 'PLANT',
+    SHOP: 'SHOP',
+    HEAD_OFFICE: 'HEAD_OFFICE',
+};
+exports.GALA_TYPES = {
+    CASH_GALA: 'CASH_GALA',
+    ONLINE_GALA: 'ONLINE_GALA',
+};
+exports.ORDER_STATUS = {
+    PLACED: 'PLACED',
+    ASSIGNED: 'ASSIGNED',
+    ACCEPTED: 'ACCEPTED',
+    PREPARING: 'PREPARING',
+    READY_FOR_PICKUP: 'READY_FOR_PICKUP',
+    OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
+    DELIVERED: 'DELIVERED',
+    COMPLETED: 'COMPLETED',
+    CANCELLED: 'CANCELLED',
+    REJECTED: 'REJECTED',
+};
+exports.ORDER_PAYMENT_STATUS = {
+    UNPAID: 'UNPAID',
+    PENDING: 'PENDING',
+    SUBMITTED: 'SUBMITTED',
+    VERIFIED: 'VERIFIED',
+    PAID: 'PAID',
+    REJECTED: 'REJECTED',
+    REFUNDED: 'REFUNDED',
+};
+exports.DELIVERY_STATUS = {
+    ASSIGNED: 'ASSIGNED',
+    ACCEPTED: 'ACCEPTED',
+    PICKED_UP: 'PICKED_UP',
+    OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
+    DELIVERED: 'DELIVERED',
+    FAILED: 'FAILED',
+    RETURNED: 'RETURNED',
+};
+exports.TRANSFER_STATUS = {
+    DRAFT: 'DRAFT',
+    DISPATCHED: 'DISPATCHED',
+    PARTIAL_RECEIVED: 'PARTIAL_RECEIVED',
+    RECEIVED: 'RECEIVED',
+    REJECTED: 'REJECTED',
+    CANCELLED: 'CANCELLED',
+};

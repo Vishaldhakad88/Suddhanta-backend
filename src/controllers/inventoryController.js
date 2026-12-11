@@ -1,0 +1,322 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.receiveTransferSchema = exports.dispatchTransferSchema = exports.adjustStockSchema = void 0;
+exports.listInventory = listInventory;
+exports.listStockMovements = listStockMovements;
+exports.getInventoryAlerts = getInventoryAlerts;
+exports.adjustStock = adjustStock;
+exports.listTransfers = listTransfers;
+exports.dispatchTransfer = dispatchTransfer;
+exports.receiveTransfer = receiveTransfer;
+const zod_1 = require("zod");
+const models_1 = require("../models");
+const inventoryService_1 = require("../services/inventoryService");
+const transferService_1 = require("../services/transferService");
+const apiResponse_1 = require("../utils/apiResponse");
+const constants_1 = require("../utils/constants");
+const transaction_1 = require("../utils/transaction");
+exports.adjustStockSchema = zod_1.z.object({
+    locationType: zod_1.z.enum(['PLANT', 'SHOP']).optional(),
+    plantId: zod_1.z.string().nullable().optional(),
+    shopId: zod_1.z.string().nullable().optional(),
+    productId: zod_1.z.string().min(1),
+    batchNumber: zod_1.z.string().optional().default('GENERAL'),
+    expiryDate: zod_1.z.string().nullable().optional(),
+    adjustmentType: zod_1.z.enum(['IN', 'ADJUSTMENT_ADD', 'ADJUSTMENT_SUB', 'DAMAGE', 'EXPIRED']),
+    quantity: zod_1.z.coerce.number().positive(),
+    costPrice: zod_1.z.coerce.number().min(0).optional(),
+    reason: zod_1.z.string().min(2),
+});
+exports.dispatchTransferSchema = zod_1.z.object({
+    fromPlantId: zod_1.z.string().optional(),
+    toShopId: zod_1.z.string().min(1),
+    notes: zod_1.z.string().optional().default(''),
+    items: zod_1.z
+        .array(zod_1.z.object({
+        productId: zod_1.z.string().min(1),
+        quantity: zod_1.z.coerce.number().positive(),
+        batchNumber: zod_1.z.string().optional(),
+    }))
+        .min(1),
+});
+exports.receiveTransferSchema = zod_1.z.object({
+    notes: zod_1.z.string().optional().default(''),
+    items: zod_1.z
+        .array(zod_1.z.object({
+        transferItemId: zod_1.z.string().min(1),
+        receivedQuantity: zod_1.z.coerce.number().min(0),
+        damagedQuantity: zod_1.z.coerce.number().min(0).default(0),
+        shortageQuantity: zod_1.z.coerce.number().min(0).default(0),
+    }))
+        .min(1),
+});
+async function listInventory(req, res, next) {
+    try {
+        const filter = { organizationId: req.scope.organizationId };
+        if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            filter.locationType = 'PLANT';
+            filter.plantId = req.scope.plantId;
+        }
+        else if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            filter.locationType = 'SHOP';
+            filter.shopId = req.scope.shopId;
+        }
+        else {
+            if (req.query.locationType)
+                filter.locationType = req.query.locationType;
+            if (req.query.plantId)
+                filter.plantId = req.query.plantId;
+            if (req.query.shopId)
+                filter.shopId = req.query.shopId;
+        }
+        if (req.query.productId)
+            filter.productId = req.query.productId;
+        const items = await models_1.Inventory.find(filter)
+            .populate('productId', 'name sku unit minStock defaultSellingPrice purchasePrice categoryId')
+            .populate('plantId', 'name code')
+            .populate('shopId', 'name code')
+            .sort({ expiryDate: 1, updatedAt: -1 })
+            .lean();
+        return (0, apiResponse_1.sendSuccess)(res, items);
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function listStockMovements(req, res, next) {
+    try {
+        const { page, limit, skip } = (0, apiResponse_1.parsePagination)(req.query);
+        const filter = { organizationId: req.scope.organizationId };
+        if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            filter.locationType = 'PLANT';
+            filter.plantId = req.scope.plantId;
+        }
+        else if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            filter.locationType = 'SHOP';
+            filter.shopId = req.scope.shopId;
+        }
+        else {
+            if (req.query.plantId)
+                filter.plantId = req.query.plantId;
+            if (req.query.shopId)
+                filter.shopId = req.query.shopId;
+        }
+        if (req.query.productId)
+            filter.productId = req.query.productId;
+        const [rows, total] = await Promise.all([
+            models_1.StockMovement.find(filter)
+                .populate('productId', 'name sku unit')
+                .populate('createdBy', 'name role')
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            models_1.StockMovement.countDocuments(filter),
+        ]);
+        return (0, apiResponse_1.sendSuccess)(res, rows, 'Stock movements fetched', 200, {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+        });
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function getInventoryAlerts(req, res, next) {
+    try {
+        const settings = await models_1.BusinessSettings.findOne({ organizationId: req.scope.organizationId }).lean();
+        const alertDays = settings?.expiryAlertDays || 3;
+        const expiryCutoff = new Date(Date.now() + alertDays * 86400000);
+        const filter = { organizationId: req.scope.organizationId, quantityOnHand: { $gt: 0 } };
+        if (req.scope.plantId) {
+            filter.locationType = 'PLANT';
+            filter.plantId = req.scope.plantId;
+        }
+        else if (req.scope.shopId) {
+            filter.locationType = 'SHOP';
+            filter.shopId = req.scope.shopId;
+        }
+        const items = await models_1.Inventory.find(filter)
+            .populate('productId', 'name sku unit minStock')
+            .populate('plantId', 'name code')
+            .populate('shopId', 'name code')
+            .lean();
+        const expiringSoon = items.filter((i) => i.expiryDate && new Date(i.expiryDate) <= expiryCutoff);
+        const lowStock = items.filter((i) => {
+            const prod = i.productId;
+            const threshold = prod?.minStock ?? settings?.lowStockThresholdDefault ?? 10;
+            return i.quantityOnHand - i.quantityReserved <= threshold;
+        });
+        return (0, apiResponse_1.sendSuccess)(res, { expiringSoon, lowStock });
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function adjustStock(req, res, next) {
+    try {
+        const data = req.body;
+        let locationType = data.locationType || 'PLANT';
+        let plantId = null;
+        let shopId = null;
+        if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            locationType = 'PLANT';
+            plantId = req.scope.plantId;
+        }
+        else if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            locationType = 'SHOP';
+            shopId = req.scope.shopId;
+        }
+        else {
+            plantId = data.plantId || null;
+            shopId = data.shopId || null;
+            locationType = shopId ? 'SHOP' : 'PLANT';
+            if (!plantId && !shopId)
+                return next(new apiResponse_1.AppError('plantId or shopId required', 400, 'LOCATION_REQUIRED'));
+        }
+        const product = await models_1.Product.findById(data.productId).lean();
+        if (!product)
+            return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
+        const result = await (0, transaction_1.runInTransaction)(async (session) => {
+            if (data.adjustmentType === 'IN' || data.adjustmentType === 'ADJUSTMENT_ADD') {
+                return (0, inventoryService_1.addStock)({
+                    organizationId: req.scope.organizationId,
+                    locationType,
+                    plantId,
+                    shopId,
+                    productId: data.productId,
+                    batchNumber: data.batchNumber,
+                    expiryDate: data.expiryDate ? new Date(data.expiryDate) : null,
+                    quantity: data.quantity,
+                    costPrice: data.costPrice ?? product.purchasePrice,
+                    movementType: data.adjustmentType === 'IN' ? 'IN' : 'ADJUSTMENT',
+                    referenceType: 'MANUAL_ADJUSTMENT',
+                    reason: data.reason,
+                    createdBy: req.user.id,
+                }, session);
+            }
+            else {
+                const movementType = data.adjustmentType === 'DAMAGE'
+                    ? 'DAMAGE'
+                    : data.adjustmentType === 'EXPIRED'
+                        ? 'EXPIRED'
+                        : 'ADJUSTMENT';
+                return (0, inventoryService_1.deductStockFEFO)({
+                    organizationId: req.scope.organizationId,
+                    locationType,
+                    plantId,
+                    shopId,
+                    productId: data.productId,
+                    batchNumber: data.batchNumber === 'GENERAL' ? undefined : data.batchNumber,
+                    quantity: data.quantity,
+                    movementType,
+                    referenceType: 'MANUAL_ADJUSTMENT',
+                    reason: data.reason,
+                    createdBy: req.user.id,
+                }, session);
+            }
+        });
+        return (0, apiResponse_1.sendSuccess)(res, result, 'Stock adjusted successfully');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+// ==================== STOCK TRANSFERS ====================
+async function listTransfers(req, res, next) {
+    try {
+        const { page, limit, skip } = (0, apiResponse_1.parsePagination)(req.query);
+        const filter = { organizationId: req.scope.organizationId };
+        if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            filter.fromPlantId = req.scope.plantId;
+        }
+        else if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            filter.toShopId = req.scope.shopId;
+        }
+        else {
+            if (req.query.fromPlantId)
+                filter.fromPlantId = req.query.fromPlantId;
+            if (req.query.toShopId)
+                filter.toShopId = req.query.toShopId;
+        }
+        if (req.query.status)
+            filter.status = req.query.status;
+        const [transfers, total] = await Promise.all([
+            models_1.StockTransfer.find(filter)
+                .populate('fromPlantId', 'name code')
+                .populate('toShopId', 'name code')
+                .populate('dispatchedBy', 'name')
+                .populate('receivedBy', 'name')
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            models_1.StockTransfer.countDocuments(filter),
+        ]);
+        const transferIds = transfers.map((t) => t._id);
+        const items = await models_1.StockTransferItem.find({ stockTransferId: { $in: transferIds } })
+            .populate('productId', 'name sku unit')
+            .lean();
+        const enriched = transfers.map((t) => ({
+            ...t,
+            items: items.filter((i) => String(i.stockTransferId) === String(t._id)),
+        }));
+        return (0, apiResponse_1.sendSuccess)(res, enriched, 'Transfers fetched', 200, {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+        });
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function dispatchTransfer(req, res, next) {
+    try {
+        const fromPlantId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.fromPlantId : req.scope.plantId;
+        if (!fromPlantId)
+            return next(new apiResponse_1.AppError('fromPlantId is required', 400, 'PLANT_REQUIRED'));
+        const result = await (0, transferService_1.createAndDispatchStockTransfer)({
+            organizationId: req.scope.organizationId,
+            fromPlantId,
+            toShopId: req.body.toShopId,
+            userId: req.user.id,
+            userRole: req.user.role,
+            notes: req.body.notes,
+            items: req.body.items,
+        });
+        return (0, apiResponse_1.sendSuccess)(res, result, 'Stock transfer dispatched', 201);
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function receiveTransfer(req, res, next) {
+    try {
+        let shopId = req.scope.shopId;
+        if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
+            const tr = await models_1.StockTransfer.findById(req.params.id).lean();
+            if (!tr)
+                return next(new apiResponse_1.AppError('Transfer not found', 404, 'TRANSFER_NOT_FOUND'));
+            shopId = String(tr.toShopId);
+        }
+        if (!shopId)
+            return next(new apiResponse_1.AppError('shopId required', 400, 'SHOP_REQUIRED'));
+        const result = await (0, transferService_1.receiveStockTransfer)({
+            organizationId: req.scope.organizationId,
+            transferId: String(req.params.id),
+            shopId,
+            userId: req.user.id,
+            userRole: req.user.role,
+            notes: req.body.notes,
+            items: req.body.items,
+        });
+        return (0, apiResponse_1.sendSuccess)(res, result, 'Stock transfer received and shop inventory updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}

@@ -1,0 +1,17 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const posController_1 = require("../controllers/posController");
+const auth_1 = require("../middleware/auth");
+const validate_1 = require("../middleware/validate");
+const constants_1 = require("../utils/constants");
+const router = (0, express_1.Router)();
+router.use(auth_1.authenticate, auth_1.enforceLocationScope);
+router.get('/products', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), posController_1.getPosCatalog);
+router.get('/sales', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), posController_1.listSales);
+router.get('/sales/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), posController_1.getSaleDetail);
+router.post('/sales', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(posController_1.createSaleSchema), posController_1.createPosSale);
+router.post('/sales/:id/cancel', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(posController_1.cancelSaleSchema), posController_1.cancelPosSale);
+router.get('/invoices/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.CUSTOMER), posController_1.getInvoiceJson);
+router.get('/invoices/:id/pdf', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.CUSTOMER), posController_1.downloadInvoicePdf);
+exports.default = router;

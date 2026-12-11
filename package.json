@@ -2,14 +2,12 @@
   "name": "suddhanta-dairy-server",
   "version": "1.0.0",
   "description": "Suddhanta Dairy ERP, POS & E-Commerce Backend",
-  "main": "dist/server.js",
+  "main": "src/server.js",
   "scripts": {
-    "dev": "tsx watch src/server.ts",
-    "build": "tsc",
-    "start": "node dist/server.js",
-    "seed": "tsx src/seed/seed.ts",
-    "test": "tsx src/tests/acceptance.test.ts",
-    "typecheck": "tsc --noEmit"
+    "dev": "nodemon src/server.js",
+    "start": "node src/server.js",
+    "seed": "node src/seed/seed.js",
+    "test": "node src/tests/acceptance.test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -30,6 +28,7 @@
     "qrcode": "^1.5.4",
     "socket.io": "^4.8.1",
     "uuid": "^11.0.5",
+    "web-push": "^4.0.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
@@ -45,6 +44,7 @@
     "@types/pdfkit": "^0.13.7",
     "@types/qrcode": "^1.5.5",
     "@types/uuid": "^10.0.0",
+    "nodemon": "^3.1.14",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }

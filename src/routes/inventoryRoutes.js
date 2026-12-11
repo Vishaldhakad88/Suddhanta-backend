@@ -1,0 +1,17 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const inventoryController_1 = require("../controllers/inventoryController");
+const auth_1 = require("../middleware/auth");
+const validate_1 = require("../middleware/validate");
+const constants_1 = require("../utils/constants");
+const router = (0, express_1.Router)();
+router.use(auth_1.authenticate, auth_1.enforceLocationScope);
+router.get('/', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), inventoryController_1.listInventory);
+router.get('/movements', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), inventoryController_1.listStockMovements);
+router.get('/alerts', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), inventoryController_1.getInventoryAlerts);
+router.post('/adjust', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(inventoryController_1.adjustStockSchema), inventoryController_1.adjustStock);
+router.get('/transfers', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), inventoryController_1.listTransfers);
+router.post('/transfers/dispatch', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), (0, validate_1.validateBody)(inventoryController_1.dispatchTransferSchema), inventoryController_1.dispatchTransfer);
+router.post('/transfers/:id/receive', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(inventoryController_1.receiveTransferSchema), inventoryController_1.receiveTransfer);
+exports.default = router;

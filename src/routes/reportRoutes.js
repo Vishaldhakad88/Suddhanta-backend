@@ -1,0 +1,14 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const reportController_1 = require("../controllers/reportController");
+const auth_1 = require("../middleware/auth");
+const constants_1 = require("../utils/constants");
+const router = (0, express_1.Router)();
+router.use(auth_1.authenticate, auth_1.enforceLocationScope);
+router.get('/admin-dashboard', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), reportController_1.getSuperAdminDashboard);
+router.get('/shop-dashboard', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getShopDashboard);
+router.get('/summary', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getComprehensiveReport);
+router.get('/product-margin', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getProductProfitabilityReport);
+router.get('/export', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.exportReportFile);
+exports.default = router;
