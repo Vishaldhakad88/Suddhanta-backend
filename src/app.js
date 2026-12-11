@@ -29,8 +29,18 @@ const reportRoutes_1 = __importDefault(require("./routes/reportRoutes"));
 function createApp() {
     const app = (0, express_1.default)();
     app.use((0, helmet_1.default)({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+    const allowedOrigins = [
+        env_1.env.clientUrl,
+        'https://suddhanta.vercel.app',
+        'http://localhost:5173',
+    ].filter(Boolean);
     app.use((0, cors_1.default)({
-        origin: env_1.env.clientUrl,
+        origin: (origin, callback) => {
+            if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
+                return callback(null, true);
+            }
+            return callback(null, env_1.env.clientUrl);
+        },
         credentials: true,
     }));
     app.use((0, compression_1.default)());
