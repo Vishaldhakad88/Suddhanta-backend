@@ -150,12 +150,18 @@ async function login(req, res, next) {
         if (!isValid) {
             return next(new apiResponse_1.AppError('Invalid email or password', 401, 'INVALID_CREDENTIALS'));
         }
+        const [plant, shop] = await Promise.all([
+            user.plantId ? models_1.Plant.findById(user.plantId).select('name code city isActive isDeleted').lean() : null,
+            user.shopId ? models_1.Shop.findById(user.shopId).select('name code city upiId isActive isDeleted').lean() : null,
+        ]);
+        if (user.shopId && (!shop || shop.isDeleted || !shop.isActive)) {
+            return next(new apiResponse_1.AppError('Your assigned shop has been deactivated. Contact Super Admin.', 403, 'SHOP_INACTIVE'));
+        }
+        if (user.plantId && (!plant || plant.isDeleted || !plant.isActive)) {
+            return next(new apiResponse_1.AppError('Your assigned plant has been deactivated. Contact Super Admin.', 403, 'PLANT_INACTIVE'));
+        }
         const { accessToken, refreshToken } = await issueSessionTokens(String(user._id));
         setRefreshCookie(res, refreshToken);
-        const [plant, shop] = await Promise.all([
-            user.plantId ? models_1.Plant.findById(user.plantId).select('name code city').lean() : null,
-            user.shopId ? models_1.Shop.findById(user.shopId).select('name code city upiId').lean() : null,
-        ]);
         await (0, auditService_1.recordAuditLog)({
             organizationId: String(user.organizationId),
             actorUserId: String(user._id),
@@ -200,6 +206,18 @@ async function refresh(req, res, next) {
         const user = await models_1.User.findById(decoded.sub).select('+refreshTokens');
         if (!user || user.isDeleted || !user.isActive) {
             return next(new apiResponse_1.AppError('Invalid refresh session', 401, 'INVALID_REFRESH'));
+        }
+        if (user.shopId) {
+            const shop = await models_1.Shop.findById(user.shopId).select('isActive isDeleted').lean();
+            if (!shop || shop.isDeleted || !shop.isActive) {
+                return next(new apiResponse_1.AppError('Assigned shop is deactivated', 401, 'SHOP_INACTIVE'));
+            }
+        }
+        if (user.plantId) {
+            const plant = await models_1.Plant.findById(user.plantId).select('isActive isDeleted').lean();
+            if (!plant || plant.isDeleted || !plant.isActive) {
+                return next(new apiResponse_1.AppError('Assigned plant is deactivated', 401, 'PLANT_INACTIVE'));
+            }
         }
         const tokenHash = (0, jwt_1.hashToken)(incomingToken);
         const matched = user.refreshTokens.find((rt) => rt.tokenHash === tokenHash && rt.jti === decoded.jti && rt.expiresAt > new Date());

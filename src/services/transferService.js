@@ -18,13 +18,13 @@ async function createAndDispatchStockTransfer(params) {
     }
     return (0, transaction_1.runInTransaction)(async (session) => {
         const [plant, shop] = await Promise.all([
-            models_1.Plant.findOne({ _id: params.fromPlantId, organizationId: params.organizationId, isDeleted: false }).session(session || null),
-            models_1.Shop.findOne({ _id: params.toShopId, organizationId: params.organizationId, isDeleted: false }).session(session || null),
+            models_1.Plant.findOne({ _id: params.fromPlantId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null),
+            models_1.Shop.findOne({ _id: params.toShopId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null),
         ]);
         if (!plant)
-            throw new apiResponse_1.AppError('Source plant not found', 404, 'PLANT_NOT_FOUND');
+            throw new apiResponse_1.AppError('Source plant not found or inactive', 404, 'PLANT_NOT_FOUND');
         if (!shop)
-            throw new apiResponse_1.AppError('Destination shop not found', 404, 'SHOP_NOT_FOUND');
+            throw new apiResponse_1.AppError('Destination shop not found or inactive', 404, 'SHOP_NOT_FOUND');
         const challanNumber = `TRN-${Date.now().toString().slice(-7)}`;
         const transferObjectId = new mongoose_1.default.Types.ObjectId();
         const transferItemsData = [];

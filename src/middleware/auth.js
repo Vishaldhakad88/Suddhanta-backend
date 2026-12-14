@@ -20,6 +20,18 @@ async function authenticate(req, _res, next) {
         if (!user || user.isDeleted || !user.isActive) {
             return next(new apiResponse_1.AppError('Account is inactive or does not exist', 401, 'UNAUTHORIZED'));
         }
+        if (user.shopId) {
+            const shop = await models_1.Shop.findById(user.shopId).select('isActive isDeleted').lean();
+            if (!shop || shop.isDeleted || !shop.isActive) {
+                return next(new apiResponse_1.AppError('Your assigned shop has been deactivated', 401, 'SHOP_INACTIVE'));
+            }
+        }
+        if (user.plantId) {
+            const plant = await models_1.Plant.findById(user.plantId).select('isActive isDeleted').lean();
+            if (!plant || plant.isDeleted || !plant.isActive) {
+                return next(new apiResponse_1.AppError('Your assigned plant has been deactivated', 401, 'PLANT_INACTIVE'));
+            }
+        }
         req.user = {
             id: String(user._id),
             organizationId: String(user.organizationId),

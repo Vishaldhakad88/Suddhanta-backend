@@ -11,10 +11,12 @@ router.use(auth_1.authenticate, auth_1.enforceLocationScope);
 router.get('/plants', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), adminController_1.listPlants);
 router.post('/plants', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(adminController_1.createPlantSchema), adminController_1.createPlant);
 router.patch('/plants/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), adminController_1.updatePlant);
+router.patch('/plants/:id/status', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(adminController_1.toggleLocationStatusSchema), adminController_1.togglePlantStatus);
 // Shops
 router.get('/shops', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), adminController_1.listShops);
 router.post('/shops', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(adminController_1.createShopSchema), adminController_1.createShop);
 router.patch('/shops/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), adminController_1.updateShop);
+router.patch('/shops/:id/status', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(adminController_1.toggleLocationStatusSchema), adminController_1.toggleShopStatus);
 router.get('/shops/:shopId/inspect', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), adminController_1.inspectShopOverview);
 // Staff & Users
 router.get('/users', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.PLANT_ADMIN), adminController_1.listUsers);

@@ -3,13 +3,15 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createStaffUserSchema = exports.createShopSchema = exports.createPlantSchema = void 0;
+exports.toggleLocationStatusSchema = exports.createStaffUserSchema = exports.createShopSchema = exports.createPlantSchema = void 0;
 exports.listPlants = listPlants;
 exports.createPlant = createPlant;
 exports.updatePlant = updatePlant;
+exports.togglePlantStatus = togglePlantStatus;
 exports.listShops = listShops;
 exports.createShop = createShop;
 exports.updateShop = updateShop;
+exports.toggleShopStatus = toggleShopStatus;
 exports.listUsers = listUsers;
 exports.createStaffUser = createStaffUser;
 exports.toggleUserStatus = toggleUserStatus;
@@ -68,13 +70,19 @@ exports.createStaffUserSchema = zod_1.z.object({
     plantId: zod_1.z.string().nullable().optional().default(null),
     shopId: zod_1.z.string().nullable().optional().default(null),
 });
+exports.toggleLocationStatusSchema = zod_1.z.object({
+    isActive: zod_1.z.boolean().optional(),
+});
 // ==================== PLANTS ====================
 async function listPlants(req, res, next) {
     try {
-        const plants = await models_1.Plant.find({
+        const filter = {
             organizationId: req.scope.organizationId,
             isDeleted: false,
-        })
+        };
+        if (req.query.activeOnly === 'true')
+            filter.isActive = true;
+        const plants = await models_1.Plant.find(filter)
             .sort({ createdAt: -1 })
             .lean();
         return (0, apiResponse_1.sendSuccess)(res, plants);
@@ -124,13 +132,43 @@ async function updatePlant(req, res, next) {
         next(err);
     }
 }
+async function togglePlantStatus(req, res, next) {
+    try {
+        const plant = await models_1.Plant.findOne({
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        });
+        if (!plant)
+            return next(new apiResponse_1.AppError('Plant not found', 404, 'PLANT_NOT_FOUND'));
+        plant.isActive = typeof req.body.isActive === 'boolean' ? req.body.isActive : !plant.isActive;
+        await plant.save();
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            plantId: String(plant._id),
+            action: 'TOGGLE_PLANT_STATUS',
+            entityType: 'Plant',
+            entityId: String(plant._id),
+            afterData: { isActive: plant.isActive },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, plant, plant.isActive ? 'Plant activated successfully' : 'Plant deactivated successfully');
+    }
+    catch (err) {
+        next(err);
+    }
+}
 // ==================== SHOPS ====================
 async function listShops(req, res, next) {
     try {
-        const shops = await models_1.Shop.find({
+        const filter = {
             organizationId: req.scope.organizationId,
             isDeleted: false,
-        })
+        };
+        if (req.query.activeOnly === 'true')
+            filter.isActive = true;
+        const shops = await models_1.Shop.find(filter)
             .populate('linkedPlantId', 'name code')
             .sort({ createdAt: -1 })
             .lean();
@@ -176,6 +214,33 @@ async function updateShop(req, res, next) {
         if (!shop)
             return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
         return (0, apiResponse_1.sendSuccess)(res, shop, 'Shop updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function toggleShopStatus(req, res, next) {
+    try {
+        const shop = await models_1.Shop.findOne({
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        });
+        if (!shop)
+            return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
+        shop.isActive = typeof req.body.isActive === 'boolean' ? req.body.isActive : !shop.isActive;
+        await shop.save();
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            shopId: String(shop._id),
+            action: 'TOGGLE_SHOP_STATUS',
+            entityType: 'Shop',
+            entityId: String(shop._id),
+            afterData: { isActive: shop.isActive },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, shop, shop.isActive ? 'Shop activated successfully' : 'Shop deactivated successfully');
     }
     catch (err) {
         next(err);

@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.productSchema = exports.categorySchema = void 0;
+exports.updateProductSchema = exports.productSchema = exports.categorySchema = void 0;
 exports.listCategories = listCategories;
 exports.createCategory = createCategory;
 exports.updateCategory = updateCategory;
@@ -8,6 +8,7 @@ exports.listProducts = listProducts;
 exports.getProductById = getProductById;
 exports.createProduct = createProduct;
 exports.updateProduct = updateProduct;
+exports.deleteProduct = deleteProduct;
 exports.setShopProductPrice = setShopProductPrice;
 exports.uploadImage = uploadImage;
 const zod_1 = require("zod");
@@ -48,6 +49,7 @@ exports.productSchema = zod_1.z.object({
     isFeatured: zod_1.z.boolean().optional().default(false),
     isActive: zod_1.z.boolean().optional().default(true),
 });
+exports.updateProductSchema = exports.productSchema.partial();
 async function getDefaultOrgId(req) {
     if (req.user?.organizationId)
         return req.user.organizationId;
@@ -193,10 +195,55 @@ async function createProduct(req, res, next) {
 }
 async function updateProduct(req, res, next) {
     try {
-        const updated = await models_1.Product.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: req.body }, { new: true });
+        const payload = { ...req.body };
+        if (typeof payload.sku === 'string') {
+            payload.sku = payload.sku.toUpperCase().trim();
+        }
+        const updated = await models_1.Product.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: payload }, { new: true });
         if (!updated)
             return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            action: 'UPDATE_PRODUCT',
+            entityType: 'Product',
+            entityId: String(updated._id),
+            afterData: {
+                name: updated.name,
+                sku: updated.sku,
+                purchasePrice: updated.purchasePrice,
+                defaultSellingPrice: updated.defaultSellingPrice,
+                isActive: updated.isActive,
+            },
+        });
         return (0, apiResponse_1.sendSuccess)(res, updated, 'Product updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function deleteProduct(req, res, next) {
+    try {
+        const existing = await models_1.Product.findOne({
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        }).lean();
+        if (!existing)
+            return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
+        const deletedSku = `${existing.sku}__DEL_${Date.now()}`;
+        await models_1.Product.findOneAndUpdate({ _id: existing._id, organizationId: req.scope.organizationId }, { $set: { isDeleted: true, isActive: false, sku: deletedSku } });
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            action: 'DELETE_PRODUCT',
+            entityType: 'Product',
+            entityId: String(existing._id),
+            afterData: { name: existing.name, isDeleted: true },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, { id: existing._id }, 'Product deleted successfully');
     }
     catch (err) {
         next(err);
