@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.toggleLocationStatusSchema = exports.createStaffUserSchema = exports.createShopSchema = exports.createPlantSchema = void 0;
+exports.toggleLocationStatusSchema = exports.resetUserPasswordSchema = exports.createStaffUserSchema = exports.createShopSchema = exports.createPlantSchema = void 0;
 exports.listPlants = listPlants;
 exports.createPlant = createPlant;
 exports.updatePlant = updatePlant;
@@ -15,6 +15,7 @@ exports.toggleShopStatus = toggleShopStatus;
 exports.listUsers = listUsers;
 exports.createStaffUser = createStaffUser;
 exports.toggleUserStatus = toggleUserStatus;
+exports.resetUserPassword = resetUserPassword;
 exports.getBusinessSettings = getBusinessSettings;
 exports.updateBusinessSettings = updateBusinessSettings;
 exports.listAuditLogs = listAuditLogs;
@@ -72,6 +73,9 @@ exports.createStaffUserSchema = zod_1.z.object({
 });
 exports.toggleLocationStatusSchema = zod_1.z.object({
     isActive: zod_1.z.boolean().optional(),
+});
+exports.resetUserPasswordSchema = zod_1.z.object({
+    newPassword: zod_1.z.string().min(6).max(100),
 });
 // ==================== PLANTS ====================
 async function listPlants(req, res, next) {
@@ -390,6 +394,45 @@ async function toggleUserStatus(req, res, next) {
             afterData: { isActive: target.isActive },
         });
         return (0, apiResponse_1.sendSuccess)(res, { id: target._id, isActive: target.isActive }, 'User status updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function resetUserPassword(req, res, next) {
+    try {
+        const filter = {
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        };
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN) {
+            filter.shopId = req.scope.shopId;
+        }
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN) {
+            filter.plantId = req.scope.plantId;
+        }
+        const target = await models_1.User.findOne(filter).select('+refreshTokens');
+        if (!target)
+            return next(new apiResponse_1.AppError('User not found', 404, 'USER_NOT_FOUND'));
+        if (target.role === constants_1.ROLES.CUSTOMER) {
+            return next(new apiResponse_1.AppError('Customer passwords cannot be reset from admin panel', 403, 'FORBIDDEN'));
+        }
+        target.passwordHash = await bcryptjs_1.default.hash(req.body.newPassword, 12);
+        target.refreshTokens = [];
+        await target.save();
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            plantId: target.plantId ? String(target.plantId) : null,
+            shopId: target.shopId ? String(target.shopId) : null,
+            action: 'RESET_USER_PASSWORD',
+            entityType: 'User',
+            entityId: String(target._id),
+            afterData: { email: target.email, role: target.role },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, { id: target._id, name: target.name, email: target.email, role: target.role }, 'Password updated successfully');
     }
     catch (err) {
         next(err);
