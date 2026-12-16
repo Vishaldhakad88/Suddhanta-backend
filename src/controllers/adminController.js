@@ -3,18 +3,21 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.toggleLocationStatusSchema = exports.resetUserPasswordSchema = exports.createStaffUserSchema = exports.createShopSchema = exports.createPlantSchema = void 0;
+exports.updateBusinessSettingsSchema = exports.updateShopSchema = exports.updatePlantSchema = exports.toggleLocationStatusSchema = exports.resetUserPasswordSchema = exports.createStaffUserSchema = exports.createShopSchema = exports.createPlantSchema = void 0;
 exports.listPlants = listPlants;
 exports.createPlant = createPlant;
 exports.updatePlant = updatePlant;
 exports.togglePlantStatus = togglePlantStatus;
+exports.deletePlant = deletePlant;
 exports.listShops = listShops;
 exports.createShop = createShop;
 exports.updateShop = updateShop;
 exports.toggleShopStatus = toggleShopStatus;
+exports.deleteShop = deleteShop;
 exports.listUsers = listUsers;
 exports.createStaffUser = createStaffUser;
 exports.toggleUserStatus = toggleUserStatus;
+exports.deleteUser = deleteUser;
 exports.resetUserPassword = resetUserPassword;
 exports.getBusinessSettings = getBusinessSettings;
 exports.updateBusinessSettings = updateBusinessSettings;
@@ -74,6 +77,31 @@ exports.createStaffUserSchema = zod_1.z.object({
 exports.toggleLocationStatusSchema = zod_1.z.object({
     isActive: zod_1.z.boolean().optional(),
 });
+exports.updatePlantSchema = exports.createPlantSchema.partial();
+exports.updateShopSchema = exports.createShopSchema.partial();
+exports.updateBusinessSettingsSchema = zod_1.z.object({
+    companyName: zod_1.z.string().min(2).optional(),
+    tagline: zod_1.z.string().optional(),
+    logoUrl: zod_1.z.string().optional(),
+    address: zod_1.z.string().optional(),
+    phone: zod_1.z.string().optional(),
+    email: zod_1.z.string().email().optional().or(zod_1.z.literal('')),
+    gstNumber: zod_1.z.string().optional(),
+    taxEnabled: zod_1.z.boolean().optional(),
+    defaultTaxRate: zod_1.z.coerce.number().min(0).max(50).optional(),
+    defaultDeliveryCharge: zod_1.z.coerce.number().min(0).optional(),
+    minOrderAmount: zod_1.z.coerce.number().min(0).optional(),
+    freeDeliveryThreshold: zod_1.z.coerce.number().min(0).optional(),
+    upiId: zod_1.z.string().optional(),
+    upiDisplayName: zod_1.z.string().optional(),
+    upiQrNote: zod_1.z.string().optional(),
+    invoicePrefix: zod_1.z.string().min(1).max(10).optional(),
+    invoiceFooter: zod_1.z.string().optional(),
+    businessOpenTime: zod_1.z.string().optional(),
+    businessCloseTime: zod_1.z.string().optional(),
+    lowStockThresholdDefault: zod_1.z.coerce.number().min(0).optional(),
+    expiryAlertDays: zod_1.z.coerce.number().int().min(1).optional(),
+});
 exports.resetUserPasswordSchema = zod_1.z.object({
     newPassword: zod_1.z.string().min(6).max(100),
 });
@@ -127,7 +155,10 @@ async function createPlant(req, res, next) {
 }
 async function updatePlant(req, res, next) {
     try {
-        const plant = await models_1.Plant.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: req.body }, { new: true });
+        const updateData = { ...req.body };
+        if (updateData.code)
+            updateData.code = updateData.code.toUpperCase().trim();
+        const plant = await models_1.Plant.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: updateData }, { new: true, runValidators: true });
         if (!plant)
             return next(new apiResponse_1.AppError('Plant not found', 404, 'PLANT_NOT_FOUND'));
         return (0, apiResponse_1.sendSuccess)(res, plant, 'Plant updated');
@@ -158,6 +189,62 @@ async function togglePlantStatus(req, res, next) {
             afterData: { isActive: plant.isActive },
         });
         return (0, apiResponse_1.sendSuccess)(res, plant, plant.isActive ? 'Plant activated successfully' : 'Plant deactivated successfully');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function deletePlant(req, res, next) {
+    try {
+        const plant = await models_1.Plant.findOne({
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        });
+        if (!plant)
+            return next(new apiResponse_1.AppError('Plant not found', 404, 'PLANT_NOT_FOUND'));
+        if (plant.isActive)
+            return next(new apiResponse_1.AppError('Deactivate the plant before removing it', 400, 'PLANT_ACTIVE'));
+        const activeStaffCount = await models_1.User.countDocuments({
+            plantId: plant._id,
+            isDeleted: false,
+            isActive: true,
+        });
+        if (activeStaffCount > 0)
+            return next(new apiResponse_1.AppError('Deactivate or reassign active plant staff before removing this plant', 400, 'ACTIVE_STAFF_EXISTS'));
+        const [milkCnt, prodCnt, purchCnt, transferCnt, invCnt, expCnt, galaTxCnt] = await Promise.all([
+            models_1.MilkCollection.countDocuments({ plantId: plant._id }),
+            models_1.Production.countDocuments({ plantId: plant._id }),
+            models_1.Purchase.countDocuments({ plantId: plant._id }),
+            models_1.StockTransfer.countDocuments({ fromPlantId: plant._id }),
+            models_1.Inventory.countDocuments({ plantId: plant._id }),
+            models_1.Expense.countDocuments({ plantId: plant._id }),
+            models_1.GalaTransaction.countDocuments({ plantId: plant._id }),
+        ]);
+        const hasHistory = milkCnt + prodCnt + purchCnt + transferCnt + invCnt + expCnt + galaTxCnt > 0;
+        if (hasHistory) {
+            plant.isDeleted = true;
+            plant.isActive = false;
+            plant.code = `${plant.code}_DEL_${Date.now()}`;
+            await plant.save();
+            await models_1.User.updateMany({ plantId: plant._id, isActive: false }, { $set: { isDeleted: true } });
+        }
+        else {
+            await models_1.User.deleteMany({ plantId: plant._id, isActive: false });
+            await models_1.GalaAccount.deleteMany({ plantId: plant._id, locationType: 'PLANT' });
+            await models_1.Plant.deleteOne({ _id: plant._id });
+        }
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            plantId: String(plant._id),
+            action: 'DELETE_PLANT',
+            entityType: 'Plant',
+            entityId: String(plant._id),
+            afterData: { name: plant.name, hardDeleted: !hasHistory },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Inactive plant removed successfully');
     }
     catch (err) {
         next(err);
@@ -214,7 +301,10 @@ async function createShop(req, res, next) {
 }
 async function updateShop(req, res, next) {
     try {
-        const shop = await models_1.Shop.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: req.body }, { new: true });
+        const updateData = { ...req.body };
+        if (updateData.code)
+            updateData.code = updateData.code.toUpperCase().trim();
+        const shop = await models_1.Shop.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: updateData }, { new: true, runValidators: true });
         if (!shop)
             return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
         return (0, apiResponse_1.sendSuccess)(res, shop, 'Shop updated');
@@ -250,6 +340,62 @@ async function toggleShopStatus(req, res, next) {
         next(err);
     }
 }
+async function deleteShop(req, res, next) {
+    try {
+        const shop = await models_1.Shop.findOne({
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        });
+        if (!shop)
+            return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
+        if (shop.isActive)
+            return next(new apiResponse_1.AppError('Deactivate the shop before removing it', 400, 'SHOP_ACTIVE'));
+        const activeStaffCount = await models_1.User.countDocuments({
+            shopId: shop._id,
+            isDeleted: false,
+            isActive: true,
+        });
+        if (activeStaffCount > 0)
+            return next(new apiResponse_1.AppError('Deactivate or reassign active shop staff before removing this shop', 400, 'ACTIVE_STAFF_EXISTS'));
+        const [saleCnt, orderCnt, transferCnt, invCnt, expCnt, galaTxCnt, ledgerCnt] = await Promise.all([
+            models_1.Sale.countDocuments({ shopId: shop._id }),
+            models_1.Order.countDocuments({ assignedShopId: shop._id }),
+            models_1.StockTransfer.countDocuments({ toShopId: shop._id }),
+            models_1.Inventory.countDocuments({ shopId: shop._id }),
+            models_1.Expense.countDocuments({ shopId: shop._id }),
+            models_1.GalaTransaction.countDocuments({ shopId: shop._id }),
+            models_1.CustomerLedger.countDocuments({ shopId: shop._id }),
+        ]);
+        const hasHistory = saleCnt + orderCnt + transferCnt + invCnt + expCnt + galaTxCnt + ledgerCnt > 0;
+        if (hasHistory) {
+            shop.isDeleted = true;
+            shop.isActive = false;
+            shop.code = `${shop.code}_DEL_${Date.now()}`;
+            await shop.save();
+            await models_1.User.updateMany({ shopId: shop._id, isActive: false }, { $set: { isDeleted: true } });
+        }
+        else {
+            await models_1.User.deleteMany({ shopId: shop._id, isActive: false });
+            await models_1.GalaAccount.deleteMany({ shopId: shop._id, locationType: 'SHOP' });
+            await models_1.Shop.deleteOne({ _id: shop._id });
+        }
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            shopId: String(shop._id),
+            action: 'DELETE_SHOP',
+            entityType: 'Shop',
+            entityId: String(shop._id),
+            afterData: { name: shop.name, hardDeleted: !hasHistory },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Inactive shop removed successfully');
+    }
+    catch (err) {
+        next(err);
+    }
+}
 // ==================== USERS & STAFF ====================
 async function listUsers(req, res, next) {
     try {
@@ -275,7 +421,7 @@ async function listUsers(req, res, next) {
                 filter.shopId = req.query.shopId;
         }
         if (req.query.search) {
-            const s = String(req.query.search);
+            const s = (0, apiResponse_1.escapeRegex)(String(req.query.search));
             filter.$or = [{ name: new RegExp(s, 'i') }, { email: new RegExp(s, 'i') }, { phone: new RegExp(s, 'i') }];
         }
         const [users, total] = await Promise.all([
@@ -318,11 +464,19 @@ async function createStaffUser(req, res, next) {
             plantId = req.scope.plantId;
             shopId = null;
         }
-        if ([constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF].includes(role) && !plantId) {
-            return next(new apiResponse_1.AppError('plantId is required for Plant roles', 400, 'PLANT_REQUIRED'));
+        if ([constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF].includes(role)) {
+            if (!plantId)
+                return next(new apiResponse_1.AppError('plantId is required for Plant roles', 400, 'PLANT_REQUIRED'));
+            const plant = await models_1.Plant.findOne({ _id: plantId, organizationId: req.scope.organizationId, isDeleted: false }).lean();
+            if (!plant)
+                return next(new apiResponse_1.AppError('Assigned plant not found', 404, 'PLANT_NOT_FOUND'));
         }
-        if ([constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF].includes(role) && !shopId) {
-            return next(new apiResponse_1.AppError('shopId is required for Shop roles', 400, 'SHOP_REQUIRED'));
+        if ([constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY].includes(role)) {
+            if (!shopId)
+                return next(new apiResponse_1.AppError('shopId is required for Shop and Delivery roles', 400, 'SHOP_REQUIRED'));
+            const shop = await models_1.Shop.findOne({ _id: shopId, organizationId: req.scope.organizationId, isDeleted: false }).lean();
+            if (!shop)
+                return next(new apiResponse_1.AppError('Assigned shop not found', 404, 'SHOP_NOT_FOUND'));
         }
         const exists = await models_1.User.findOne({ email: email.toLowerCase().trim() });
         if (exists) {
@@ -375,14 +529,18 @@ async function toggleUserStatus(req, res, next) {
         };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN) {
             filter.shopId = req.scope.shopId;
+            filter.role = { $in: [constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY] };
         }
         else if (req.user.role === constants_1.ROLES.PLANT_ADMIN) {
             filter.plantId = req.scope.plantId;
+            filter.role = constants_1.ROLES.PLANT_STAFF;
         }
         const target = await models_1.User.findOne(filter);
         if (!target)
             return next(new apiResponse_1.AppError('User not found', 404, 'USER_NOT_FOUND'));
-        target.isActive = typeof req.body.isActive === 'boolean' ? req.body.isActive : !target.isActive;
+        if (String(target._id) === String(req.user.id))
+            return next(new apiResponse_1.AppError('You cannot deactivate your own account', 400, 'SELF_STATUS_CHANGE'));
+        target.isActive = typeof req.body?.isActive === 'boolean' ? req.body.isActive : !target.isActive;
         await target.save();
         await (0, auditService_1.recordAuditLog)({
             organizationId: req.scope.organizationId,
@@ -399,6 +557,63 @@ async function toggleUserStatus(req, res, next) {
         next(err);
     }
 }
+async function deleteUser(req, res, next) {
+    try {
+        const filter = {
+            _id: req.params.id,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        };
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN) {
+            filter.shopId = req.scope.shopId;
+            filter.role = { $in: [constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY] };
+        }
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN) {
+            filter.plantId = req.scope.plantId;
+            filter.role = constants_1.ROLES.PLANT_STAFF;
+        }
+        const target = await models_1.User.findOne(filter);
+        if (!target)
+            return next(new apiResponse_1.AppError('User not found', 404, 'USER_NOT_FOUND'));
+        if (String(target._id) === String(req.user.id))
+            return next(new apiResponse_1.AppError('You cannot remove your own account', 400, 'SELF_DELETE'));
+        if (target.isActive)
+            return next(new apiResponse_1.AppError('Deactivate this user before removing', 400, 'USER_ACTIVE'));
+        const [saleCnt, expCnt, galaCnt, milkCnt, prodCnt, purchCnt, transferCnt, deliveryCnt] = await Promise.all([
+            models_1.Sale.countDocuments({ createdBy: target._id }),
+            models_1.Expense.countDocuments({ createdBy: target._id }),
+            models_1.GalaTransaction.countDocuments({ createdBy: target._id }),
+            models_1.MilkCollection.countDocuments({ createdBy: target._id }),
+            models_1.Production.countDocuments({ createdBy: target._id }),
+            models_1.Purchase.countDocuments({ createdBy: target._id }),
+            models_1.StockTransfer.countDocuments({ $or: [{ createdBy: target._id }, { receivedBy: target._id }] }),
+            models_1.DeliveryAssignment.countDocuments({ deliveryBoyId: target._id }),
+        ]);
+        const hasHistory = saleCnt + expCnt + galaCnt + milkCnt + prodCnt + purchCnt + transferCnt + deliveryCnt > 0;
+        if (hasHistory) {
+            target.isDeleted = true;
+            target.isActive = false;
+            target.email = `deleted_${Date.now()}_${target.email}`;
+            await target.save();
+        }
+        else {
+            await models_1.User.deleteOne({ _id: target._id });
+        }
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: req.scope.organizationId,
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            action: 'DELETE_USER',
+            entityType: 'User',
+            entityId: String(target._id),
+            afterData: { name: target.name, role: target.role, hardDeleted: !hasHistory },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Inactive user removed successfully');
+    }
+    catch (err) {
+        next(err);
+    }
+}
 async function resetUserPassword(req, res, next) {
     try {
         const filter = {
@@ -408,9 +623,11 @@ async function resetUserPassword(req, res, next) {
         };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN) {
             filter.shopId = req.scope.shopId;
+            filter.role = { $in: [constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY] };
         }
         else if (req.user.role === constants_1.ROLES.PLANT_ADMIN) {
             filter.plantId = req.scope.plantId;
+            filter.role = constants_1.ROLES.PLANT_STAFF;
         }
         const target = await models_1.User.findOne(filter).select('+refreshTokens');
         if (!target)
@@ -456,7 +673,7 @@ async function getBusinessSettings(req, res, next) {
 }
 async function updateBusinessSettings(req, res, next) {
     try {
-        const settings = await models_1.BusinessSettings.findOneAndUpdate({ organizationId: req.scope.organizationId }, { $set: req.body }, { new: true, upsert: true });
+        const settings = await models_1.BusinessSettings.findOneAndUpdate({ organizationId: req.scope.organizationId }, { $set: req.body }, { new: true, upsert: true, runValidators: true });
         await (0, auditService_1.recordAuditLog)({
             organizationId: req.scope.organizationId,
             actorUserId: req.user.id,
@@ -479,7 +696,7 @@ async function listAuditLogs(req, res, next) {
         if (req.query.entityType)
             filter.entityType = req.query.entityType;
         if (req.query.action)
-            filter.action = new RegExp(String(req.query.action), 'i');
+            filter.action = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.action)), 'i');
         const [logs, total] = await Promise.all([
             models_1.AuditLog.find(filter)
                 .populate('actorUserId', 'name email role')

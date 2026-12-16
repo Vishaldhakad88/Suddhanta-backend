@@ -241,11 +241,20 @@ async function refresh(req, res, next) {
 async function logout(req, res, next) {
     try {
         const incomingToken = req.cookies?.sd_refresh_token || req.body?.refreshToken;
-        if (incomingToken && req.user) {
+        if (incomingToken) {
             const tokenHash = (0, jwt_1.hashToken)(incomingToken);
-            await models_1.User.updateOne({ _id: req.user.id }, { $pull: { refreshTokens: { tokenHash } } });
+            if (req.user) {
+                await models_1.User.updateOne({ _id: req.user.id }, { $pull: { refreshTokens: { tokenHash } } });
+            }
+            else {
+                await models_1.User.updateOne({ 'refreshTokens.tokenHash': tokenHash }, { $pull: { refreshTokens: { tokenHash } } });
+            }
         }
-        res.clearCookie('sd_refresh_token');
+        res.clearCookie('sd_refresh_token', {
+            httpOnly: true,
+            sameSite: 'lax',
+            secure: process.env.NODE_ENV === 'production',
+        });
         return (0, apiResponse_1.sendSuccess)(res, null, 'Logged out successfully');
     }
     catch (err) {
@@ -270,7 +279,6 @@ async function forgotPassword(req, res, next) {
     try {
         const user = await models_1.User.findOne({ email: req.body.email.toLowerCase().trim(), isDeleted: false });
         if (!user) {
-            // Do not reveal user existence
             return (0, apiResponse_1.sendSuccess)(res, { emailSent: true }, 'If an account exists, reset instructions were generated');
         }
         const rawToken = crypto_1.default.randomBytes(24).toString('hex');
@@ -281,7 +289,7 @@ async function forgotPassword(req, res, next) {
             emailSent: true,
             // Returned in non-production for local testing when SMTP is not configured
             ...(process.env.NODE_ENV !== 'production' ? { devResetToken: rawToken } : {}),
-        }, 'Password reset token generated');
+        }, 'If an account exists, reset instructions were generated');
     }
     catch (err) {
         next(err);
@@ -313,7 +321,7 @@ async function changePassword(req, res, next) {
     try {
         if (!req.user)
             return next(new apiResponse_1.AppError('Unauthorized', 401, 'UNAUTHORIZED'));
-        const user = await models_1.User.findById(req.user.id).select('+passwordHash');
+        const user = await models_1.User.findById(req.user.id).select('+passwordHash +refreshTokens');
         if (!user)
             return next(new apiResponse_1.AppError('User not found', 404, 'USER_NOT_FOUND'));
         const valid = await bcryptjs_1.default.compare(req.body.currentPassword, user.passwordHash);
@@ -321,6 +329,7 @@ async function changePassword(req, res, next) {
             return next(new apiResponse_1.AppError('Current password is incorrect', 400, 'INVALID_PASSWORD'));
         }
         user.passwordHash = await bcryptjs_1.default.hash(req.body.newPassword, 12);
+        user.refreshTokens = [];
         await user.save();
         return (0, apiResponse_1.sendSuccess)(res, null, 'Password updated successfully');
     }

@@ -43,7 +43,7 @@ const saleItemSchema = new mongoose_1.Schema({
     productName: { type: String, required: true },
     unit: { type: String, required: true },
     batchNumber: { type: String, default: 'GENERAL' },
-    quantity: { type: Number, required: true, min: 0.01 },
+    quantity: { type: Number, required: true, min: 0.001 },
     unitPrice: { type: Number, required: true, min: 0 },
     discountAmount: { type: Number, default: 0, min: 0 },
     taxRate: { type: Number, default: 0, min: 0 },

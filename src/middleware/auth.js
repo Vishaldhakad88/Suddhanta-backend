@@ -54,7 +54,12 @@ async function optionalAuthenticate(req, _res, next) {
     if (!authHeader?.startsWith('Bearer ')) {
         return next();
     }
-    return authenticate(req, _res, next);
+    return authenticate(req, _res, (err) => {
+        if (err) {
+            req.user = undefined;
+        }
+        next();
+    });
 }
 function authorizeRoles(...allowedRoles) {
     return (req, _res, next) => {

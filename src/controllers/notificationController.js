@@ -5,19 +5,22 @@ exports.markNotificationRead = markNotificationRead;
 exports.markAllNotificationsRead = markAllNotificationsRead;
 const models_1 = require("../models");
 const apiResponse_1 = require("../utils/apiResponse");
+function buildNotificationScopeFilter(user, organizationId) {
+    const orClauses = [{ userId: user.id }];
+    if (user.shopId)
+        orClauses.push({ shopId: user.shopId, userId: null });
+    if (user.plantId)
+        orClauses.push({ plantId: user.plantId, userId: null });
+    if (user.role === 'SUPER_ADMIN')
+        orClauses.push({ targetRole: 'SUPER_ADMIN' });
+    return {
+        organizationId,
+        $or: orClauses,
+    };
+}
 async function listMyNotifications(req, res, next) {
     try {
-        const orClauses = [{ userId: req.user.id }];
-        if (req.user.shopId)
-            orClauses.push({ shopId: req.user.shopId, userId: null });
-        if (req.user.plantId)
-            orClauses.push({ plantId: req.user.plantId, userId: null });
-        if (req.user.role === 'SUPER_ADMIN')
-            orClauses.push({ targetRole: 'SUPER_ADMIN' });
-        const rows = await models_1.Notification.find({
-            organizationId: req.scope.organizationId,
-            $or: orClauses,
-        })
+        const rows = await models_1.Notification.find(buildNotificationScopeFilter(req.user, req.scope.organizationId))
             .sort({ createdAt: -1 })
             .limit(40)
             .lean();
@@ -30,7 +33,10 @@ async function listMyNotifications(req, res, next) {
 }
 async function markNotificationRead(req, res, next) {
     try {
-        await models_1.Notification.updateOne({ _id: req.params.id, organizationId: req.scope.organizationId }, { $set: { isRead: true, readAt: new Date() } });
+        const result = await models_1.Notification.updateOne({ _id: req.params.id, ...buildNotificationScopeFilter(req.user, req.scope.organizationId) }, { $set: { isRead: true, readAt: new Date() } });
+        if (!result.matchedCount) {
+            return next(new apiResponse_1.AppError('Notification not found', 404, 'NOTIFICATION_NOT_FOUND'));
+        }
         return (0, apiResponse_1.sendSuccess)(res, null, 'Notification marked as read');
     }
     catch (err) {
@@ -39,14 +45,7 @@ async function markNotificationRead(req, res, next) {
 }
 async function markAllNotificationsRead(req, res, next) {
     try {
-        const orClauses = [{ userId: req.user.id }];
-        if (req.user.shopId)
-            orClauses.push({ shopId: req.user.shopId, userId: null });
-        if (req.user.plantId)
-            orClauses.push({ plantId: req.user.plantId, userId: null });
-        if (req.user.role === 'SUPER_ADMIN')
-            orClauses.push({ targetRole: 'SUPER_ADMIN' });
-        await models_1.Notification.updateMany({ organizationId: req.scope.organizationId, isRead: false, $or: orClauses }, { $set: { isRead: true, readAt: new Date() } });
+        await models_1.Notification.updateMany({ ...buildNotificationScopeFilter(req.user, req.scope.organizationId), isRead: false }, { $set: { isRead: true, readAt: new Date() } });
         return (0, apiResponse_1.sendSuccess)(res, null, 'All notifications marked as read');
     }
     catch (err) {

@@ -16,7 +16,8 @@ async function createAndDispatchStockTransfer(params) {
     if (!params.items.length) {
         throw new apiResponse_1.AppError('Transfer must contain at least one product', 400, 'EMPTY_TRANSFER');
     }
-    return (0, transaction_1.runInTransaction)(async (session) => {
+    let result;
+    result = await (0, transaction_1.runInTransaction)(async (session) => {
         const [plant, shop] = await Promise.all([
             models_1.Plant.findOne({ _id: params.fromPlantId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null),
             models_1.Shop.findOne({ _id: params.toShopId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null),
@@ -25,7 +26,7 @@ async function createAndDispatchStockTransfer(params) {
             throw new apiResponse_1.AppError('Source plant not found or inactive', 404, 'PLANT_NOT_FOUND');
         if (!shop)
             throw new apiResponse_1.AppError('Destination shop not found or inactive', 404, 'SHOP_NOT_FOUND');
-        const challanNumber = `TRN-${Date.now().toString().slice(-7)}`;
+        const challanNumber = `TRN-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 899)}`;
         const transferObjectId = new mongoose_1.default.Types.ObjectId();
         const transferItemsData = [];
         for (const item of params.items) {
@@ -87,17 +88,18 @@ async function createAndDispatchStockTransfer(params) {
             entityId: String(transfer._id),
             afterData: { challanNumber, itemCount: transferItems.length },
         }, session);
-        await (0, auditService_1.createNotification)({
-            organizationId: params.organizationId,
-            shopId: params.toShopId,
-            title: 'Incoming Stock Dispatch',
-            message: `Transfer challan ${challanNumber} dispatched from ${plant.name}`,
-            type: 'TRANSFER',
-            referenceType: 'STOCK_TRANSFER',
-            referenceId: String(transfer._id),
-        });
-        return { transfer, items: transferItems };
+        return { transfer, items: transferItems, plantName: plant.name, challanNumber };
     });
+    await (0, auditService_1.createNotification)({
+        organizationId: params.organizationId,
+        shopId: params.toShopId,
+        title: 'Incoming Stock Dispatch',
+        message: `Transfer challan ${result.challanNumber} dispatched from ${result.plantName}`,
+        type: 'TRANSFER',
+        referenceType: 'STOCK_TRANSFER',
+        referenceId: String(result.transfer._id),
+    });
+    return { transfer: result.transfer, items: result.items };
 }
 async function receiveStockTransfer(params) {
     return (0, transaction_1.runInTransaction)(async (session) => {
@@ -109,27 +111,34 @@ async function receiveStockTransfer(params) {
         if (!transfer) {
             throw new apiResponse_1.AppError('Stock transfer not found for this shop', 404, 'TRANSFER_NOT_FOUND');
         }
-        if (transfer.status !== constants_1.TRANSFER_STATUS.DISPATCHED) {
+        if (![constants_1.TRANSFER_STATUS.DISPATCHED, constants_1.TRANSFER_STATUS.PARTIAL_RECEIVED].includes(transfer.status)) {
             throw new apiResponse_1.AppError(`Transfer cannot be received in status ${transfer.status}`, 400, 'INVALID_TRANSFER_STATUS');
         }
         const dbItems = await models_1.StockTransferItem.find({ stockTransferId: transfer._id }).session(session || null);
-        let anyDiscrepancy = false;
+        let anyPendingOrDiscrepancy = false;
+        let anyQtyChanged = false;
         for (const dbItem of dbItems) {
             const inputItem = params.items.find((i) => String(i.transferItemId) === String(dbItem._id));
-            const received = inputItem ? inputItem.receivedQuantity : dbItem.sentQuantity;
-            const damaged = inputItem ? inputItem.damagedQuantity || 0 : 0;
-            const shortage = inputItem ? inputItem.shortageQuantity || 0 : 0;
-            if (received + damaged + shortage > dbItem.sentQuantity + 0.001) {
+            const addReceived = inputItem ? Number(inputItem.receivedQuantity || 0) : 0;
+            const addDamaged = inputItem ? Number(inputItem.damagedQuantity || 0) : 0;
+            const addShortage = inputItem ? Number(inputItem.shortageQuantity || 0) : 0;
+            const nextReceived = Number(((dbItem.receivedQuantity || 0) + addReceived).toFixed(4));
+            const nextDamaged = Number(((dbItem.damagedQuantity || 0) + addDamaged).toFixed(4));
+            const nextShortage = Number(((dbItem.shortageQuantity || 0) + addShortage).toFixed(4));
+            if (nextReceived + nextDamaged + nextShortage > dbItem.sentQuantity + 0.001) {
                 throw new apiResponse_1.AppError('Received + damaged + shortage cannot exceed sent quantity', 400, 'INVALID_RECEIVE_QTY');
             }
-            if (damaged > 0 || shortage > 0 || received < dbItem.sentQuantity) {
-                anyDiscrepancy = true;
+            if (nextDamaged > 0 || nextShortage > 0 || nextReceived < dbItem.sentQuantity - 0.001) {
+                anyPendingOrDiscrepancy = true;
             }
-            dbItem.receivedQuantity = received;
-            dbItem.damagedQuantity = damaged;
-            dbItem.shortageQuantity = shortage;
-            await dbItem.save(session ? { session } : undefined);
-            if (received > 0) {
+            if (addReceived > 0 || addDamaged > 0 || addShortage > 0) {
+                anyQtyChanged = true;
+                dbItem.receivedQuantity = nextReceived;
+                dbItem.damagedQuantity = nextDamaged;
+                dbItem.shortageQuantity = nextShortage;
+                await dbItem.save(session ? { session } : undefined);
+            }
+            if (addReceived > 0) {
                 await (0, inventoryService_1.addStock)({
                     organizationId: params.organizationId,
                     locationType: 'SHOP',
@@ -137,7 +146,7 @@ async function receiveStockTransfer(params) {
                     productId: String(dbItem.productId),
                     batchNumber: dbItem.batchNumber,
                     expiryDate: dbItem.expiryDate,
-                    quantity: received,
+                    quantity: addReceived,
                     costPrice: dbItem.unitCost,
                     movementType: 'TRANSFER_IN',
                     referenceType: 'STOCK_TRANSFER',
@@ -147,7 +156,10 @@ async function receiveStockTransfer(params) {
                 }, session);
             }
         }
-        transfer.status = anyDiscrepancy ? constants_1.TRANSFER_STATUS.PARTIAL_RECEIVED : constants_1.TRANSFER_STATUS.RECEIVED;
+        if (!anyQtyChanged) {
+            throw new apiResponse_1.AppError('Please enter valid received, damaged, or shortage quantities', 400, 'NO_ITEMS_RECEIVED');
+        }
+        transfer.status = anyPendingOrDiscrepancy ? constants_1.TRANSFER_STATUS.PARTIAL_RECEIVED : constants_1.TRANSFER_STATUS.RECEIVED;
         transfer.receivedBy = new mongoose_1.default.Types.ObjectId(params.userId);
         transfer.receivedAt = new Date();
         transfer.approvedBy = new mongoose_1.default.Types.ObjectId(params.userId);

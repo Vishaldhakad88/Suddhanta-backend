@@ -48,10 +48,10 @@ router.get('/products/:id', auth_1.optionalAuthenticate, catalogController_1.get
 // Protected Admin & Shop catalog management
 router.use(auth_1.authenticate, auth_1.enforceLocationScope);
 router.post('/categories', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(catalogController_1.categorySchema), catalogController_1.createCategory);
-router.patch('/categories/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), catalogController_1.updateCategory);
+router.patch('/categories/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(catalogController_1.updateCategorySchema), catalogController_1.updateCategory);
 router.post('/products', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(catalogController_1.productSchema), catalogController_1.createProduct);
 router.patch('/products/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), (0, validate_1.validateBody)(catalogController_1.updateProductSchema), catalogController_1.updateProduct);
 router.delete('/products/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), catalogController_1.deleteProduct);
-router.put('/products/:id/shop-price', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN), catalogController_1.setShopProductPrice);
-router.post('/upload', upload_1.uploadMiddleware.single('file'), catalogController_1.uploadImage);
+router.put('/products/:id/shop-price', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN), (0, validate_1.validateBody)(catalogController_1.shopPriceSchema), catalogController_1.setShopProductPrice);
+router.post('/upload', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.CUSTOMER), upload_1.uploadMiddleware.single('file'), catalogController_1.uploadImage);
 exports.default = router;

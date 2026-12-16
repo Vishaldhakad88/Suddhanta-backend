@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.updateProductSchema = exports.productSchema = exports.categorySchema = void 0;
+exports.shopPriceSchema = exports.updateCategorySchema = exports.updateProductSchema = exports.productSchema = exports.categorySchema = void 0;
 exports.listCategories = listCategories;
 exports.createCategory = createCategory;
 exports.updateCategory = updateCategory;
@@ -49,6 +49,11 @@ exports.productSchema = zod_1.z.object({
     isFeatured: zod_1.z.boolean().optional().default(false),
     isActive: zod_1.z.boolean().optional().default(true),
 });
+exports.updateCategorySchema = exports.categorySchema.partial();
+exports.shopPriceSchema = zod_1.z.object({
+    sellingPrice: zod_1.z.coerce.number().min(0),
+    shopId: zod_1.z.string().optional(),
+});
 exports.updateProductSchema = exports.productSchema.partial();
 async function getDefaultOrgId(req) {
     if (req.user?.organizationId)
@@ -91,7 +96,14 @@ async function createCategory(req, res, next) {
 }
 async function updateCategory(req, res, next) {
     try {
-        const updated = await models_1.Category.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId }, { $set: req.body }, { new: true });
+        const updateData = { ...req.body };
+        if (updateData.slug || updateData.name) {
+            updateData.slug = (updateData.slug || updateData.name)
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-')
+                .replace(/(^-|-$)/g, '');
+        }
+        const updated = await models_1.Category.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId }, { $set: updateData }, { new: true, runValidators: true });
         if (!updated)
             return next(new apiResponse_1.AppError('Category not found', 404, 'CATEGORY_NOT_FOUND'));
         return (0, apiResponse_1.sendSuccess)(res, updated, 'Category updated');
@@ -115,7 +127,7 @@ async function listProducts(req, res, next) {
         if (req.query.featured === 'true')
             filter.isFeatured = true;
         if (req.query.search) {
-            const rx = new RegExp(String(req.query.search), 'i');
+            const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search)), 'i');
             filter.$or = [{ name: rx }, { sku: rx }, { barcode: rx }, { description: rx }];
         }
         const [products, total] = await Promise.all([
@@ -146,25 +158,37 @@ async function listProducts(req, res, next) {
 async function getProductById(req, res, next) {
     try {
         const orgId = await getDefaultOrgId(req);
-        const product = await models_1.Product.findOne({
+        const filter = {
             _id: req.params.id,
             organizationId: orgId,
             isDeleted: false,
-        })
+        };
+        if (!req.user || req.user.role === constants_1.ROLES.CUSTOMER) {
+            filter.isActive = true;
+        }
+        const product = await models_1.Product.findOne(filter)
             .populate('categoryId', 'name slug')
             .lean();
         if (!product)
             return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
+        const shopIdForPrice = req.user?.shopId || req.query.shopId || null;
         const related = await models_1.Product.find({
             organizationId: orgId,
-            categoryId: product.categoryId,
+            categoryId: product.categoryId?._id || product.categoryId,
             _id: { $ne: product._id },
             isActive: true,
             isDeleted: false,
         })
             .limit(4)
             .lean();
-        return (0, apiResponse_1.sendSuccess)(res, { ...product, relatedProducts: related });
+        return (0, apiResponse_1.sendSuccess)(res, {
+            ...product,
+            effectiveSellingPrice: (0, models_1.resolveProductPriceForShop)(product, shopIdForPrice),
+            relatedProducts: related.map((r) => ({
+                ...r,
+                effectiveSellingPrice: (0, models_1.resolveProductPriceForShop)(r, shopIdForPrice),
+            })),
+        });
     }
     catch (err) {
         next(err);
@@ -251,10 +275,17 @@ async function deleteProduct(req, res, next) {
 }
 async function setShopProductPrice(req, res, next) {
     try {
-        const { sellingPrice } = zod_1.z.object({ sellingPrice: zod_1.z.coerce.number().min(0), shopId: zod_1.z.string().optional() }).parse(req.body);
+        const { sellingPrice } = req.body;
         const targetShopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.shopId : req.scope.shopId;
         if (!targetShopId)
             return next(new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED'));
+        const shopExists = await models_1.Shop.findOne({
+            _id: targetShopId,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        }).lean();
+        if (!shopExists)
+            return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
         const product = await models_1.Product.findOne({
             _id: req.params.id,
             organizationId: req.scope.organizationId,

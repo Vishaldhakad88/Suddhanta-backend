@@ -36,10 +36,11 @@ function createApp() {
     ].filter(Boolean);
     app.use((0, cors_1.default)({
         origin: (origin, callback) => {
-            if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
+            const isProjectPreview = typeof origin === 'string' && /^https:\/\/suddhanta(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(origin);
+            if (!origin || allowedOrigins.includes(origin) || isProjectPreview) {
                 return callback(null, true);
             }
-            return callback(null, env_1.env.clientUrl);
+            return callback(new Error('CORS origin not allowed'));
         },
         credentials: true,
     }));

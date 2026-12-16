@@ -192,15 +192,22 @@ async function cancelPosSale(req, res, next) {
         next(err);
     }
 }
+function buildInvoiceScopeFilter(req) {
+    const filter = {
+        _id: req.params.id,
+        organizationId: req.scope.organizationId,
+    };
+    if (req.user.role === constants_1.ROLES.CUSTOMER) {
+        filter.customerId = req.user.customerId || '__NONE__';
+    }
+    else if (req.scope.shopId) {
+        filter.shopId = req.scope.shopId;
+    }
+    return filter;
+}
 async function getInvoiceJson(req, res, next) {
     try {
-        const filter = {
-            _id: req.params.id,
-            organizationId: req.scope.organizationId,
-        };
-        if (req.scope.shopId)
-            filter.shopId = req.scope.shopId;
-        const invoice = await models_1.Invoice.findOne(filter).populate('shopId', 'name code address phone').lean();
+        const invoice = await models_1.Invoice.findOne(buildInvoiceScopeFilter(req)).populate('shopId', 'name code address phone').lean();
         if (!invoice)
             return next(new apiResponse_1.AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
         return (0, apiResponse_1.sendSuccess)(res, invoice);
@@ -211,13 +218,7 @@ async function getInvoiceJson(req, res, next) {
 }
 async function downloadInvoicePdf(req, res, next) {
     try {
-        const filter = {
-            _id: req.params.id,
-            organizationId: req.scope.organizationId,
-        };
-        if (req.scope.shopId)
-            filter.shopId = req.scope.shopId;
-        const invoice = await models_1.Invoice.findOne(filter);
+        const invoice = await models_1.Invoice.findOne(buildInvoiceScopeFilter(req));
         if (!invoice)
             return next(new apiResponse_1.AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
         const [shop, settings] = await Promise.all([

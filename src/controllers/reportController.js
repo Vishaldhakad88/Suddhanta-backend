@@ -23,13 +23,24 @@ function getDateRange(query) {
     start.setHours(0, 0, 0, 0);
     return { start, end };
 }
+function toIstDateKey(date) {
+    return new Date(date.getTime() + 5.5 * 3600000).toISOString().slice(0, 10);
+}
 async function getSuperAdminDashboard(req, res, next) {
     try {
         const orgId = new mongoose_1.default.Types.ObjectId(req.scope.organizationId);
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        const last14Start = new Date(Date.now() - 13 * 86400000);
-        last14Start.setHours(0, 0, 0, 0);
+        const nowIstOffset = 5.5 * 3600000;
+        const istTodayStr = toIstDateKey(new Date());
+        const todayStart = new Date(`${istTodayStr}T00:00:00.000+05:30`);
+        const last14Start = new Date(todayStart.getTime() - 13 * 86400000);
+        const paidOrCompletedOrderMatch = {
+            organizationId: orgId,
+            orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+            $or: [
+                { paymentStatus: { $in: [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED] } },
+                { orderStatus: { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
+            ],
+        };
         const [totalPlants, totalShops, totalStaff, totalCustomers, todayCounterAgg, todayOnlineAgg, galaAccounts, customersWithBalance, expensesAgg, purchasesAgg, productionAgg, stockAgg, dailyCounterTrend, dailyOnlineTrend, shopSalesAgg, topProductsAgg, expenseCatAgg, unassignedOrdersCount,] = await Promise.all([
             models_1.Plant.countDocuments({ organizationId: orgId, isDeleted: false }),
             models_1.Shop.countDocuments({ organizationId: orgId, isDeleted: false }),
@@ -46,8 +57,7 @@ async function getSuperAdminDashboard(req, res, next) {
             models_1.Order.aggregate([
                 {
                     $match: {
-                        organizationId: orgId,
-                        orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+                        ...paidOrCompletedOrderMatch,
                         createdAt: { $gte: todayStart },
                     },
                 },
@@ -79,7 +89,7 @@ async function getSuperAdminDashboard(req, res, next) {
                 { $match: { organizationId: orgId, status: 'COMPLETED', createdAt: { $gte: last14Start } } },
                 {
                     $group: {
-                        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+                        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } },
                         amount: { $sum: '$totalAmount' },
                     },
                 },
@@ -88,14 +98,13 @@ async function getSuperAdminDashboard(req, res, next) {
             models_1.Order.aggregate([
                 {
                     $match: {
-                        organizationId: orgId,
-                        orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+                        ...paidOrCompletedOrderMatch,
                         createdAt: { $gte: last14Start },
                     },
                 },
                 {
                     $group: {
-                        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+                        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } },
                         amount: { $sum: '$totalAmount' },
                     },
                 },
@@ -110,6 +119,9 @@ async function getSuperAdminDashboard(req, res, next) {
             ]),
             models_1.SaleItem.aggregate([
                 { $match: { organizationId: orgId } },
+                { $lookup: { from: 'sales', localField: 'saleId', foreignField: '_id', as: 'sale' } },
+                { $unwind: '$sale' },
+                { $match: { 'sale.status': 'COMPLETED' } },
                 { $group: { _id: '$productName', revenue: { $sum: '$totalAmount' }, qty: { $sum: '$quantity' } } },
                 { $sort: { revenue: -1 } },
                 { $limit: 8 },
@@ -135,7 +147,7 @@ async function getSuperAdminDashboard(req, res, next) {
         // Merge 14-day sales chart
         const dateMap = new Map();
         for (let i = 13; i >= 0; i--) {
-            const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
+            const d = toIstDateKey(new Date(Date.now() - i * 86400000));
             dateMap.set(d, { date: d, counterSales: 0, onlineSales: 0, total: 0 });
         }
         for (const row of dailyCounterTrend) {
@@ -206,6 +218,10 @@ async function getShopDashboard(req, res, next) {
                         organizationId: orgId,
                         assignedShopId: shopId,
                         orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+                        $or: [
+                            { paymentStatus: { $in: [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED] } },
+                            { orderStatus: { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
+                        ],
                         createdAt: { $gte: todayStart },
                     },
                 },
@@ -355,6 +371,9 @@ async function getComprehensiveReport(req, res, next) {
                         createdAt: { $gte: start, $lte: end },
                     },
                 },
+                { $lookup: { from: 'sales', localField: 'saleId', foreignField: '_id', as: 'sale' } },
+                { $unwind: '$sale' },
+                { $match: { 'sale.status': 'COMPLETED' } },
                 { $group: { _id: '$productName', quantity: { $sum: '$quantity' }, total: { $sum: '$totalAmount' } } },
                 { $sort: { total: -1 } },
             ]),
@@ -370,7 +389,7 @@ async function getComprehensiveReport(req, res, next) {
             ]),
         ]);
         const counterRevenue = salesAgg[0]?.revenue || 0;
-        const onlineRevenue = ordersAgg[0]?.revenue || 0;
+        const onlineRevenue = ordersAgg[0]?.paidRevenue || 0;
         const totalExpenses = expensesAgg.reduce((s, e) => s + e.total, 0);
         const totalPurchases = purchasesAgg[0]?.total || 0;
         const netProfit = Number((counterRevenue + onlineRevenue - totalExpenses - totalPurchases).toFixed(2));
@@ -411,9 +430,47 @@ async function exportReportFile(req, res, next) {
             status: 'COMPLETED',
             createdAt: { $gte: start, $lte: end },
         };
-        if (req.scope.shopId)
+        const orderExportFilter = {
+            organizationId: orgId,
+            orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+            $or: [
+                { paymentStatus: { $in: [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED] } },
+                { orderStatus: { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
+            ],
+            createdAt: { $gte: start, $lte: end },
+        };
+        if (req.scope.shopId) {
             filter.shopId = new mongoose_1.default.Types.ObjectId(req.scope.shopId);
-        const sales = await models_1.Sale.find(filter).populate('shopId', 'name code').sort({ createdAt: -1 }).lean();
+            orderExportFilter.assignedShopId = new mongoose_1.default.Types.ObjectId(req.scope.shopId);
+        }
+        const [sales, onlineOrders] = await Promise.all([
+            models_1.Sale.find(filter).populate('shopId', 'name code').sort({ createdAt: -1 }).lean(),
+            models_1.Order.find(orderExportFilter).populate('assignedShopId', 'name code').populate('customerId', 'name').sort({ createdAt: -1 }).lean(),
+        ]);
+        const rowsToExport = [
+            ...sales.map((s) => ({
+                createdAt: s.createdAt,
+                ref: s.invoiceNumber,
+                channel: 'COUNTER',
+                shopName: s.shopId?.name || '-',
+                customerName: s.customerName,
+                method: s.paymentMethod,
+                total: s.totalAmount,
+                paid: s.paidAmount,
+                credit: s.creditAmount,
+            })),
+            ...onlineOrders.map((o) => ({
+                createdAt: o.createdAt,
+                ref: o.orderNumber,
+                channel: 'ONLINE',
+                shopName: o.assignedShopId?.name || 'Unassigned',
+                customerName: o.customerId?.name || 'Online Customer',
+                method: `${o.paymentMethod} (${o.paymentStatus})`,
+                total: o.totalAmount,
+                paid: ['PAID', 'VERIFIED'].includes(o.paymentStatus) ? o.totalAmount : 0,
+                credit: 0,
+            })),
+        ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         if (format === 'pdf') {
             const doc = new pdfkit_1.default({ size: 'A4', margin: 40 });
             const chunks = [];
@@ -423,12 +480,11 @@ async function exportReportFile(req, res, next) {
                 res.setHeader('Content-Disposition', 'attachment; filename=suddhanta-sales-report.pdf');
                 res.send(Buffer.concat(chunks));
             });
-            doc.fillColor('#166534').fontSize(16).font('Helvetica-Bold').text('SUDDHANTA DAIRY — SALES REPORT');
+            doc.fillColor('#166534').fontSize(16).font('Helvetica-Bold').text('SUDDHANTA DAIRY — SALES REPORT (COUNTER + ONLINE)');
             doc.fillColor('#1F2937').fontSize(9).font('Helvetica').text(`Period: ${start.toLocaleDateString('en-IN')} to ${end.toLocaleDateString('en-IN')}`);
             doc.moveDown(1);
-            for (const s of sales) {
-                const shop = s.shopId;
-                doc.text(`${new Date(s.createdAt).toLocaleDateString('en-IN')} | ${s.invoiceNumber} | ${shop?.name || '-'} | ${s.customerName} | ${s.paymentMethod} | Rs.${s.totalAmount.toFixed(2)}`);
+            for (const row of rowsToExport) {
+                doc.text(`${new Date(row.createdAt).toLocaleDateString('en-IN')} | [${row.channel}] ${row.ref} | ${row.shopName} | ${row.customerName} | ${row.method} | Rs.${row.total.toFixed(2)}`);
             }
             doc.end();
             return;
@@ -437,25 +493,26 @@ async function exportReportFile(req, res, next) {
         const sheet = workbook.addWorksheet('Sales Report');
         sheet.columns = [
             { header: 'Date', key: 'date', width: 20 },
-            { header: 'Invoice #', key: 'invoiceNumber', width: 22 },
+            { header: 'Channel', key: 'channel', width: 12 },
+            { header: 'Invoice / Order #', key: 'invoiceNumber', width: 22 },
             { header: 'Shop', key: 'shop', width: 22 },
             { header: 'Customer', key: 'customer', width: 24 },
-            { header: 'Payment Method', key: 'method', width: 16 },
+            { header: 'Payment Method', key: 'method', width: 22 },
             { header: 'Total (INR)', key: 'total', width: 15 },
             { header: 'Paid (INR)', key: 'paid', width: 15 },
             { header: 'Credit (INR)', key: 'credit', width: 15 },
         ];
-        for (const s of sales) {
-            const shop = s.shopId;
+        for (const row of rowsToExport) {
             sheet.addRow({
-                date: new Date(s.createdAt).toLocaleString('en-IN'),
-                invoiceNumber: s.invoiceNumber,
-                shop: shop?.name || '-',
-                customer: s.customerName,
-                method: s.paymentMethod,
-                total: s.totalAmount,
-                paid: s.paidAmount,
-                credit: s.creditAmount,
+                date: new Date(row.createdAt).toLocaleString('en-IN'),
+                channel: row.channel,
+                invoiceNumber: row.ref,
+                shop: row.shopName,
+                customer: row.customerName,
+                method: row.method,
+                total: row.total,
+                paid: row.paid,
+                credit: row.credit,
             });
         }
         const buf = await workbook.xlsx.writeBuffer();
@@ -480,24 +537,26 @@ async function getProductProfitabilityReport(req, res, next) {
             models_1.Product.find({ organizationId: orgId, isDeleted: false })
                 .select('name sku unit purchasePrice defaultSellingPrice')
                 .lean(),
-            models_1.Production.aggregate([
-                {
-                    $match: {
-                        organizationId: orgId,
-                        status: 'COMPLETED',
-                        productionDate: { $gte: start, $lte: end },
+            shopId
+                ? Promise.resolve([])
+                : models_1.Production.aggregate([
+                    {
+                        $match: {
+                            organizationId: orgId,
+                            status: 'COMPLETED',
+                            productionDate: { $gte: start, $lte: end },
+                        },
                     },
-                },
-                {
-                    $group: {
-                        _id: '$productId',
-                        milkUsedLitres: { $sum: '$inputMilkLitres' },
-                        producedQty: { $sum: '$outputQuantity' },
-                        wastageQty: { $sum: '$wastageQuantity' },
-                        productionCost: { $sum: '$productionCost' },
+                    {
+                        $group: {
+                            _id: '$productId',
+                            milkUsedLitres: { $sum: '$inputMilkLitres' },
+                            producedQty: { $sum: '$outputQuantity' },
+                            wastageQty: { $sum: '$wastageQuantity' },
+                            productionCost: { $sum: '$productionCost' },
+                        },
                     },
-                },
-            ]),
+                ]),
             models_1.SaleItem.aggregate([
                 {
                     $match: {
@@ -543,6 +602,10 @@ async function getProductProfitabilityReport(req, res, next) {
                 {
                     $match: {
                         'order.orderStatus': { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+                        $or: [
+                            { 'order.paymentStatus': { $in: [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED] } },
+                            { 'order.orderStatus': { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
+                        ],
                         ...(shopId ? { 'order.assignedShopId': shopId } : {}),
                     },
                 },

@@ -16,16 +16,8 @@ async function ensureLocationGalaAccounts(organizationId, locationType, plantId,
         plantId: plantId ? new mongoose_1.default.Types.ObjectId(plantId) : null,
         shopId: shopId ? new mongoose_1.default.Types.ObjectId(shopId) : null,
     };
-    let cashGala = await models_1.GalaAccount.findOne({ ...filterBase, accountType: constants_1.GALA_TYPES.CASH_GALA }).session(session || null);
-    if (!cashGala) {
-        const [created] = await models_1.GalaAccount.create([{ ...filterBase, accountType: constants_1.GALA_TYPES.CASH_GALA, openingBalance: 0, currentBalance: 0 }], session ? { session } : undefined);
-        cashGala = created;
-    }
-    let onlineGala = await models_1.GalaAccount.findOne({ ...filterBase, accountType: constants_1.GALA_TYPES.ONLINE_GALA }).session(session || null);
-    if (!onlineGala) {
-        const [created] = await models_1.GalaAccount.create([{ ...filterBase, accountType: constants_1.GALA_TYPES.ONLINE_GALA, openingBalance: 0, currentBalance: 0 }], session ? { session } : undefined);
-        onlineGala = created;
-    }
+    const cashGala = await models_1.GalaAccount.findOneAndUpdate({ ...filterBase, accountType: constants_1.GALA_TYPES.CASH_GALA }, { $setOnInsert: { ...filterBase, accountType: constants_1.GALA_TYPES.CASH_GALA, openingBalance: 0, currentBalance: 0 } }, { new: true, upsert: true, session: session || undefined });
+    const onlineGala = await models_1.GalaAccount.findOneAndUpdate({ ...filterBase, accountType: constants_1.GALA_TYPES.ONLINE_GALA }, { $setOnInsert: { ...filterBase, accountType: constants_1.GALA_TYPES.ONLINE_GALA, openingBalance: 0, currentBalance: 0 } }, { new: true, upsert: true, session: session || undefined });
     return { cashGala, onlineGala };
 }
 async function recordGalaTransaction(input, session) {

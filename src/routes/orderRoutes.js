@@ -18,7 +18,7 @@ router.post('/:id/assign-shop', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUP
 router.get('/shop', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), orderController_1.listShopOrders);
 router.post('/:id/respond', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(orderController_1.shopRespondSchema), orderController_1.shopRespond);
 router.post('/:id/assign-delivery', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(orderController_1.assignDeliverySchema), orderController_1.shopAssignDelivery);
-router.post('/:id/confirm-cod', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), orderController_1.shopConfirmCod);
+router.post('/:id/confirm-cod', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(orderController_1.confirmCodSchema), orderController_1.shopConfirmCod);
 router.post('/:id/ready-for-pickup', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), orderController_1.shopMarkReadyForPickup);
 router.post('/:id/complete-pickup', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(orderController_1.pickupOtpSchema), orderController_1.shopCompletePickup);
 // UPI Verifications
@@ -28,6 +28,6 @@ router.post('/verifications/:id/review', (0, auth_1.authorizeRoles)(constants_1.
 router.get('/delivery/my', (0, auth_1.authorizeRoles)(constants_1.ROLES.DELIVERY_BOY), orderController_1.listMyDeliveries);
 router.post('/delivery/:assignmentId/status', (0, auth_1.authorizeRoles)(constants_1.ROLES.DELIVERY_BOY), (0, validate_1.validateBody)(orderController_1.deliveryStatusSchema), orderController_1.updateMyDelivery);
 // Shared Order Detail & Cancellation
-router.get('/:id', orderController_1.getOrderDetail);
+router.get('/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.CUSTOMER, constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY), orderController_1.getOrderDetail);
 router.post('/:id/cancel', (0, auth_1.authorizeRoles)(constants_1.ROLES.CUSTOMER, constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(orderController_1.cancelOrderSchema), orderController_1.cancelOrderHandler);
 exports.default = router;

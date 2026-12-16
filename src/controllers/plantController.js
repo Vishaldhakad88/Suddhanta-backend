@@ -46,7 +46,7 @@ exports.milkCollectionSchema = zod_1.z.object({
     qualityStatus: zod_1.z.enum(['ACCEPTED', 'REJECTED']).default('ACCEPTED'),
     ratePerLitre: zod_1.z.coerce.number().min(0),
     paymentMethod: zod_1.z.enum(['CASH', 'ONLINE', 'CREDIT']).default('CREDIT'),
-    paidAmount: zod_1.z.coerce.number().min(0).optional().default(0),
+    paidAmount: zod_1.z.coerce.number().min(0).optional(),
     notes: zod_1.z.string().optional().default(''),
 });
 exports.productionSchema = zod_1.z.object({
@@ -202,11 +202,18 @@ async function getPlantDashboard(req, res, next) {
 async function listSuppliers(req, res, next) {
     try {
         const filter = { organizationId: req.scope.organizationId };
-        if (req.scope.plantId) {
-            filter.$or = [{ plantId: req.scope.plantId }, { plantId: null }];
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            filter.shopId = req.scope.shopId;
         }
-        else if (req.query.plantId) {
-            filter.plantId = req.query.plantId;
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            filter.plantId = req.scope.plantId;
+            filter.shopId = null;
+        }
+        else {
+            if (req.query.plantId)
+                filter.plantId = req.query.plantId;
+            if (req.query.shopId)
+                filter.shopId = req.query.shopId;
         }
         if (req.query.supplierType)
             filter.supplierType = req.query.supplierType;
@@ -269,8 +276,13 @@ async function createMilkCollection(req, res, next) {
     try {
         const plantId = resolvePlantId(req);
         const data = req.body;
+        const supplier = await models_1.Supplier.findOne({ _id: data.supplierId, organizationId: req.scope.organizationId }).lean();
+        if (!supplier)
+            return next(new apiResponse_1.AppError('Supplier not found', 404, 'SUPPLIER_NOT_FOUND'));
         const totalAmount = data.qualityStatus === 'REJECTED' ? 0 : Number((data.quantityLitres * data.ratePerLitre).toFixed(2));
-        const paidAmount = data.paymentMethod === 'CREDIT' ? 0 : Math.min(totalAmount, data.paidAmount || totalAmount);
+        const paidAmount = data.paymentMethod === 'CREDIT'
+            ? 0
+            : Math.min(totalAmount, data.paidAmount !== undefined ? data.paidAmount : totalAmount);
         const paymentStatus = totalAmount === 0 || paidAmount >= totalAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID';
         const entry = await (0, transaction_1.runInTransaction)(async (session) => {
             const [created] = await models_1.MilkCollection.create([
@@ -371,7 +383,25 @@ async function createProductionBatch(req, res, next) {
             const expiryDate = data.expiryDate
                 ? new Date(data.expiryDate)
                 : new Date(prodDate.getTime() + (product.shelfLifeDays || 3) * 86400000);
-            const batchNumber = (data.batchNumber || `${product.sku}-${prodDate.toISOString().slice(2, 10).replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`).toUpperCase();
+            const batchNumber = (data.batchNumber || `${product.sku}-${prodDate.toISOString().slice(2, 10).replace(/-/g, '')}-${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 89)}`).toUpperCase();
+            if ((data.inputMilkLitres || 0) > 0) {
+                const plantObjectId = new mongoose_1.default.Types.ObjectId(plantId);
+                const [milkAgg, usedAgg] = await Promise.all([
+                    models_1.MilkCollection.aggregate([
+                        { $match: { plantId: plantObjectId, qualityStatus: 'ACCEPTED' } },
+                        { $group: { _id: null, total: { $sum: '$quantityLitres' } } },
+                    ]).session(session || null),
+                    models_1.Production.aggregate([
+                        { $match: { plantId: plantObjectId } },
+                        { $group: { _id: null, total: { $sum: '$inputMilkLitres' } } },
+                    ]).session(session || null),
+                ]);
+                const rawMilkAvailable = Number(((milkAgg[0]?.total || 0) - (usedAgg[0]?.total || 0)).toFixed(4));
+                if (rawMilkAvailable < data.inputMilkLitres - 1e-6) {
+                    throw new apiResponse_1.AppError(`Insufficient raw milk stock at plant. Available: ${Math.max(0, rawMilkAvailable)} L, Required: ${data.inputMilkLitres} L`, 400, 'INSUFFICIENT_RAW_MILK');
+                }
+            }
+            const productionObjectId = new mongoose_1.default.Types.ObjectId();
             const costPerUnit = data.outputQuantity > 0
                 ? Number(((data.productionCost || 0) / data.outputQuantity).toFixed(2))
                 : product.purchasePrice;
@@ -386,6 +416,7 @@ async function createProductionBatch(req, res, next) {
                         quantity: mat.quantity,
                         movementType: 'PRODUCTION_OUT',
                         referenceType: 'PRODUCTION',
+                        referenceId: String(productionObjectId),
                         reason: `Used in production batch ${batchNumber}`,
                         createdBy: req.user.id,
                     }, session);
@@ -393,6 +424,7 @@ async function createProductionBatch(req, res, next) {
             }
             const [production] = await models_1.Production.create([
                 {
+                    _id: productionObjectId,
                     organizationId: req.scope.organizationId,
                     plantId,
                     batchNumber,
@@ -509,31 +541,45 @@ async function createPurchase(req, res, next) {
             shopId = req.scope.shopId;
         }
         else {
-            plantId = data.plantId || null;
-            shopId = data.shopId || null;
-            locationType = shopId ? 'SHOP' : 'PLANT';
+            if (data.shopId) {
+                locationType = 'SHOP';
+                shopId = data.shopId;
+                plantId = null;
+            }
+            else if (data.plantId) {
+                locationType = 'PLANT';
+                plantId = data.plantId;
+                shopId = null;
+            }
             if (!plantId && !shopId)
                 return next(new apiResponse_1.AppError('plantId or shopId is required', 400, 'LOCATION_REQUIRED'));
         }
+        const supplier = await models_1.Supplier.findOne({ _id: data.supplierId, organizationId: req.scope.organizationId }).lean();
+        if (!supplier)
+            return next(new apiResponse_1.AppError('Supplier not found', 404, 'SUPPLIER_NOT_FOUND'));
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
             let subtotal = 0;
             let taxAmount = 0;
             const preparedItems = [];
             for (const line of data.items) {
-                const lineSub = line.quantity * line.rate - (line.discountAmount || 0);
+                const prod = await models_1.Product.findOne({ _id: line.productId, organizationId: req.scope.organizationId, isDeleted: false }).session(session || null);
+                if (!prod)
+                    throw new apiResponse_1.AppError(`Product not found: ${line.productId}`, 404, 'PRODUCT_NOT_FOUND');
+                const lineDiscount = line.discountAmount || 0;
+                const lineSub = Math.max(0, line.quantity * line.rate - lineDiscount);
                 const lineTax = Number(((lineSub * (line.taxRate || 0)) / 100).toFixed(2));
                 const lineTotal = Number((lineSub + lineTax).toFixed(2));
-                subtotal += line.quantity * line.rate;
+                subtotal += lineSub;
                 taxAmount += lineTax;
                 preparedItems.push({
-                    productId: new mongoose_1.default.Types.ObjectId(line.productId),
+                    productId: prod._id,
                     batchNumber: (line.batchNumber || 'GENERAL').toUpperCase(),
                     expiryDate: line.expiryDate ? new Date(line.expiryDate) : null,
                     quantity: line.quantity,
                     rate: line.rate,
                     taxRate: line.taxRate || 0,
                     taxAmount: lineTax,
-                    discountAmount: line.discountAmount || 0,
+                    discountAmount: lineDiscount,
                     totalAmount: lineTotal,
                 });
             }

@@ -44,6 +44,22 @@ function errorHandler(err, _req, res, _next) {
             code: 'INVALID_ID',
         });
     }
+    if (err.name === 'ZodError') {
+        return res.status(400).json({
+            success: false,
+            message: 'Validation failed',
+            code: 'VALIDATION_ERROR',
+            details: err.issues || err.errors,
+        });
+    }
+    if (err.name === 'MulterError') {
+        const isSize = err.code === 'LIMIT_FILE_SIZE';
+        return res.status(isSize ? 413 : 400).json({
+            success: false,
+            message: isSize ? 'File size exceeds 5MB limit' : err.message || 'File upload error',
+            code: err.code || 'UPLOAD_ERROR',
+        });
+    }
     console.error('Unhandled error:', err);
     return res.status(500).json({
         success: false,

@@ -189,6 +189,11 @@ async function assignOrderToShop(params) {
             order.orderStatus !== constants_1.ORDER_STATUS.ASSIGNED) {
             throw new apiResponse_1.AppError(`Cannot assign order in status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
         }
+        if (order.assignedShopId &&
+            String(order.assignedShopId) !== String(params.shopId) &&
+            [constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
+            throw new apiResponse_1.AppError('Cannot reassign an order whose payment is already verified/paid at another shop', 400, 'PAYMENT_ALREADY_SETTLED');
+        }
         const shop = await models_1.Shop.findOne({
             _id: params.shopId,
             organizationId: params.organizationId,
@@ -203,6 +208,8 @@ async function assignOrderToShop(params) {
         order.assignedShopId = shop._id;
         order.orderStatus = constants_1.ORDER_STATUS.ASSIGNED;
         await order.save(session ? { session } : undefined);
+        // Backfill shopId on any UPI payment verifications submitted before shop assignment
+        await models_1.PaymentVerification.updateMany({ orderId: order._id }, { $set: { shopId: shop._id } }, session ? { session } : undefined);
         const [assignment] = await models_1.OrderAssignment.create([
             {
                 organizationId: params.organizationId,
@@ -368,6 +375,9 @@ async function submitUpiPaymentProof(params) {
         if (order.paymentMethod !== 'UPI') {
             throw new apiResponse_1.AppError('This order is not a UPI order', 400, 'INVALID_PAYMENT_METHOD');
         }
+        if ([constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED].includes(order.orderStatus)) {
+            throw new apiResponse_1.AppError(`Cannot submit UPI proof when order is ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
+        }
         if (order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.VERIFIED || order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.PAID) {
             throw new apiResponse_1.AppError('Payment is already verified', 400, 'ALREADY_VERIFIED');
         }
@@ -414,6 +424,9 @@ async function verifyUpiPayment(params) {
         const order = await models_1.Order.findById(verification.orderId).session(session || null);
         if (!order)
             throw new apiResponse_1.AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+        if (order.orderStatus === constants_1.ORDER_STATUS.CANCELLED) {
+            throw new apiResponse_1.AppError('Cannot verify payment for a cancelled order', 400, 'ORDER_CANCELLED');
+        }
         if (params.reviewerRole !== constants_1.ROLES.SUPER_ADMIN &&
             String(order.assignedShopId) !== String(params.reviewerShopId)) {
             throw new apiResponse_1.AppError('You can only verify payments for your assigned shop orders', 403, 'FORBIDDEN');
@@ -430,6 +443,9 @@ async function verifyUpiPayment(params) {
         }
         if (!order.assignedShopId) {
             throw new apiResponse_1.AppError('Order must be assigned to a Shop before verifying UPI payment into Shop Online Gala', 400, 'SHOP_ASSIGNMENT_REQUIRED');
+        }
+        if (Math.abs((verification.submittedAmount || 0) - verification.expectedAmount) > 0.01) {
+            throw new apiResponse_1.AppError(`Submitted UPI amount (${verification.submittedAmount}) does not match expected order amount (${verification.expectedAmount})`, 400, 'AMOUNT_MISMATCH');
         }
         const idempotencyKey = `UPI_ORDER:${order._id}`;
         let payment = await models_1.Payment.findOne({
@@ -568,6 +584,12 @@ async function updateDeliveryProgress(params) {
         const order = await models_1.Order.findById(assignment.orderId).session(session || null);
         if (!order)
             throw new apiResponse_1.AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+        if ([constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED].includes(order.orderStatus)) {
+            throw new apiResponse_1.AppError(`Cannot update delivery for order in status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
+        }
+        if ([constants_1.DELIVERY_STATUS.DELIVERED, constants_1.DELIVERY_STATUS.FAILED, constants_1.DELIVERY_STATUS.RETURNED].includes(assignment.status)) {
+            throw new apiResponse_1.AppError(`Delivery assignment is already closed (${assignment.status})`, 400, 'INVALID_DELIVERY_STATUS');
+        }
         assignment.status = params.status;
         if (params.notes)
             assignment.notes = params.notes;
@@ -579,7 +601,7 @@ async function updateDeliveryProgress(params) {
             order.orderStatus = constants_1.ORDER_STATUS.OUT_FOR_DELIVERY;
         }
         else if (params.status === constants_1.DELIVERY_STATUS.DELIVERED) {
-            if (order.deliveryOtp && params.deliveryOtp !== order.deliveryOtp) {
+            if (!order.deliveryOtp || String(params.deliveryOtp || '').trim() !== order.deliveryOtp) {
                 throw new apiResponse_1.AppError('Invalid delivery OTP', 400, 'INVALID_OTP');
             }
             if (order.paymentMethod === 'UPI' && order.paymentStatus !== constants_1.ORDER_PAYMENT_STATUS.VERIFIED && order.paymentStatus !== constants_1.ORDER_PAYMENT_STATUS.PAID) {
@@ -602,6 +624,14 @@ async function updateDeliveryProgress(params) {
         }
         else if (params.status === constants_1.DELIVERY_STATUS.FAILED || params.status === constants_1.DELIVERY_STATUS.RETURNED) {
             assignment.failureReason = params.failureReason || 'Delivery failed';
+            await (0, inventoryService_1.releaseOrderReservations)({
+                organizationId: params.organizationId,
+                orderId: String(order._id),
+                createdBy: params.deliveryBoyId,
+                reason: `Delivery ${params.status.toLowerCase()}: ${assignment.failureReason}`,
+            }, session);
+            order.orderStatus = constants_1.ORDER_STATUS.CANCELLED;
+            order.cancellationReason = assignment.failureReason;
         }
         await assignment.save(session ? { session } : undefined);
         await order.save(session ? { session } : undefined);
@@ -633,7 +663,13 @@ async function confirmCodDeliveryCollection(params) {
         if (order.paymentMethod !== 'COD') {
             throw new apiResponse_1.AppError('Order payment method is not COD', 400, 'NOT_COD_ORDER');
         }
+        if ([constants_1.ORDER_STATUS.PLACED, constants_1.ORDER_STATUS.ASSIGNED, constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED].includes(order.orderStatus)) {
+            throw new apiResponse_1.AppError(`Cannot confirm COD collection in order status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
+        }
         const amount = params.amountCollected ?? order.totalAmount;
+        if (Math.abs(amount - order.totalAmount) > 0.01) {
+            throw new apiResponse_1.AppError(`Collected COD amount (${amount}) must match order total (${order.totalAmount})`, 400, 'INVALID_COD_AMOUNT');
+        }
         const idempotencyKey = `COD_ORDER:${order._id}`;
         const existing = await models_1.Payment.findOne({
             organizationId: params.organizationId,
@@ -682,6 +718,7 @@ async function confirmCodDeliveryCollection(params) {
             order.orderStatus = constants_1.ORDER_STATUS.COMPLETED;
         }
         await order.save(session ? { session } : undefined);
+        await models_1.Invoice.updateOne({ orderId: order._id }, { $set: { paidAmount: amount } }, session ? { session } : undefined);
         await models_1.DeliveryAssignment.updateOne({ orderId: order._id }, {
             $set: {
                 codAmountCollected: amount,
@@ -713,6 +750,9 @@ async function markOrderReadyForPickup(params) {
             throw new apiResponse_1.AppError('Order not found for this shop', 404, 'ORDER_NOT_FOUND');
         if (order.fulfillmentType !== 'PICKUP') {
             throw new apiResponse_1.AppError('Order is not a Shop Pickup order', 400, 'INVALID_FULFILLMENT');
+        }
+        if (![constants_1.ORDER_STATUS.ACCEPTED, constants_1.ORDER_STATUS.PREPARING].includes(order.orderStatus)) {
+            throw new apiResponse_1.AppError(`Order must be ACCEPTED or PREPARING before marking ready for pickup (current: ${order.orderStatus})`, 400, 'INVALID_ORDER_STATUS');
         }
         const prevStatus = order.orderStatus;
         if (!order.pickupOtp)
@@ -856,6 +896,26 @@ async function cancelOrder(params) {
             createdBy: params.actorUserId,
             reason: `Order cancelled: ${params.reason}`,
         }, session);
+        if (order.assignedShopId &&
+            [constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
+            const galaType = order.paymentMethod === 'UPI' ? constants_1.GALA_TYPES.ONLINE_GALA : constants_1.GALA_TYPES.CASH_GALA;
+            await (0, galaService_1.recordGalaTransaction)({
+                organizationId: params.organizationId,
+                locationType: 'SHOP',
+                shopId: String(order.assignedShopId),
+                accountType: galaType,
+                idempotencyKey: `REVERSAL:ORDER:${order._id}`,
+                transactionType: 'REVERSAL',
+                direction: 'OUT',
+                amount: order.totalAmount,
+                referenceType: 'ORDER',
+                referenceId: String(order._id),
+                reason: `Refund reversal for cancelled Order ${order.orderNumber}: ${params.reason}`,
+                createdBy: params.actorUserId,
+            }, session);
+            await models_1.Payment.updateMany({ organizationId: params.organizationId, referenceType: 'ORDER', referenceId: order._id }, { $set: { status: 'REFUNDED' } }, session ? { session } : undefined);
+            order.paymentStatus = constants_1.ORDER_PAYMENT_STATUS.REFUNDED;
+        }
         const prevStatus = order.orderStatus;
         order.orderStatus = constants_1.ORDER_STATUS.CANCELLED;
         order.cancellationReason = params.reason;

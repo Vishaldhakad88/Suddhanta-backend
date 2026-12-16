@@ -51,12 +51,20 @@ function buildInvoicePdfBuffer(invoice, shopName, shopAddress, shopPhone, settin
         let y = tableTop + 28;
         doc.font('Helvetica').fontSize(9).fillColor('#1F2937');
         for (const item of invoice.itemsSnapshot || []) {
+            if (y > 740) {
+                doc.addPage();
+                y = 45;
+            }
             doc.text(`${item.productName} (${item.unit})`, 48, y, { width: 190 });
             doc.text(String(item.quantity), 245, y, { width: 65, align: 'right' });
             doc.text(`Rs.${item.unitPrice.toFixed(2)}`, 315, y, { width: 65, align: 'right' });
             doc.text(`Rs.${item.taxAmount.toFixed(2)}`, 385, y, { width: 65, align: 'right' });
             doc.text(`Rs.${item.totalAmount.toFixed(2)}`, 455, y, { width: 92, align: 'right' });
             y += 20;
+        }
+        if (y > 670) {
+            doc.addPage();
+            y = 45;
         }
         doc.moveTo(40, y + 4).lineTo(555, y + 4).strokeColor('#E5E7EB').stroke();
         y += 14;

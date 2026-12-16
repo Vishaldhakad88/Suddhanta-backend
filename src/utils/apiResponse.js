@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.AppError = void 0;
 exports.sendSuccess = sendSuccess;
 exports.parsePagination = parsePagination;
+exports.escapeRegex = escapeRegex;
 class AppError extends Error {
     statusCode;
     code;
@@ -29,4 +30,7 @@ function parsePagination(query) {
     const limit = Math.min(200, Math.max(1, Number(query.limit) || 20));
     const skip = (page - 1) * limit;
     return { page, limit, skip };
+}
+function escapeRegex(value) {
+    return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

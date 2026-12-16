@@ -110,7 +110,21 @@ async function createCounterSale(input) {
                 });
             }
         }
-        const billDiscount = Math.min(subtotal - totalItemDiscount, Number((input.discountAmount || 0).toFixed(2)));
+        const preBillTaxable = Number((subtotal - totalItemDiscount).toFixed(2));
+        const billDiscount = Math.min(preBillTaxable, Number((input.discountAmount || 0).toFixed(2)));
+        const taxScale = preBillTaxable > 0 && billDiscount > 0 ? Math.max(0, (preBillTaxable - billDiscount) / preBillTaxable) : 1;
+        const adjustedTotalTax = Number((totalTax * taxScale).toFixed(2));
+        if (billDiscount > 0 && preBillTaxable > 0) {
+            for (const pItem of preparedItems) {
+                const itemNetBeforeBillDisc = pItem.totalAmount - pItem.taxAmount;
+                const itemShare = itemNetBeforeBillDisc / preBillTaxable;
+                const itemBillDisc = Number((billDiscount * itemShare).toFixed(2));
+                pItem.discountAmount = Number((pItem.discountAmount + itemBillDisc).toFixed(2));
+                pItem.taxAmount = Number((pItem.taxAmount * taxScale).toFixed(2));
+                pItem.totalAmount = Math.max(0, Number((itemNetBeforeBillDisc - itemBillDisc + pItem.taxAmount).toFixed(2)));
+            }
+        }
+        totalTax = adjustedTotalTax;
         const totalDiscount = Number((totalItemDiscount + billDiscount).toFixed(2));
         const totalAmount = Math.max(0, Number((subtotal - totalDiscount + totalTax).toFixed(2)));
         let cashPaid = 0;
@@ -135,8 +149,8 @@ async function createCounterSale(input) {
             if (totalPaid > totalAmount + 0.01) {
                 throw new apiResponse_1.AppError('Paid amount cannot exceed invoice total', 400, 'INVALID_SPLIT_AMOUNT');
             }
-            creditAmount = Number((totalAmount - totalPaid).toFixed(2));
-            if (creditAmount > 0.01 && !customerDoc) {
+            creditAmount = Math.max(0, Number((totalAmount - totalPaid).toFixed(2)));
+            if (creditAmount > 0 && !customerDoc) {
                 throw new apiResponse_1.AppError('Unpaid balance requires a customer account for Udhar', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
             }
         }
@@ -390,6 +404,7 @@ async function cancelOrReturnSale(params) {
         sale.cancelledAt = new Date();
         await sale.save(session ? { session } : undefined);
         await models_1.Invoice.updateOne({ saleId: sale._id }, { $set: { status: 'CANCELLED' } }, session ? { session } : undefined);
+        await models_1.Payment.updateMany({ organizationId: params.organizationId, referenceType: 'SALE', referenceId: sale._id, status: 'COMPLETED' }, { $set: { status: 'REFUNDED' } }, session ? { session } : undefined);
         await (0, auditService_1.recordAuditLog)({
             organizationId: params.organizationId,
             actorUserId: params.userId,

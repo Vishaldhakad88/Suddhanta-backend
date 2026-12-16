@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.cancelOrderSchema = exports.pickupOtpSchema = exports.deliveryStatusSchema = exports.assignDeliverySchema = exports.verifyUpiSchema = exports.upiProofSchema = exports.shopRespondSchema = exports.assignShopSchema = exports.placeOrderSchema = void 0;
+exports.confirmCodSchema = exports.cancelOrderSchema = exports.pickupOtpSchema = exports.deliveryStatusSchema = exports.assignDeliverySchema = exports.verifyUpiSchema = exports.upiProofSchema = exports.shopRespondSchema = exports.assignShopSchema = exports.placeOrderSchema = void 0;
 exports.createOrder = createOrder;
 exports.listMyOrders = listMyOrders;
 exports.getOrderDetail = getOrderDetail;
@@ -62,6 +62,10 @@ exports.verifyUpiSchema = zod_1.z.object({
 });
 exports.assignDeliverySchema = zod_1.z.object({
     deliveryBoyId: zod_1.z.string().min(1),
+});
+exports.confirmCodSchema = zod_1.z.object({
+    amountCollected: zod_1.z.coerce.number().positive().optional(),
+    shopId: zod_1.z.string().optional(),
 });
 exports.deliveryStatusSchema = zod_1.z.object({
     status: zod_1.z.enum([
@@ -144,6 +148,13 @@ async function getOrderDetail(req, res, next) {
             .lean();
         if (!order)
             return next(new apiResponse_1.AppError('Order not found', 404, 'ORDER_NOT_FOUND'));
+        if (req.user.role === constants_1.ROLES.DELIVERY_BOY) {
+            delete order.deliveryOtp;
+            delete order.pickupOtp;
+        }
+        else if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            delete order.pickupOtp;
+        }
         const [items, history, assignments, verifications, settings] = await Promise.all([
             models_1.OrderItem.find({ orderId: order._id }).lean(),
             models_1.OrderStatusHistory.find({ orderId: order._id }).sort({ createdAt: 1 }).lean(),
@@ -273,11 +284,17 @@ async function listShopOrders(req, res, next) {
             models_1.OrderItem.find({ orderId: { $in: orderIds } }).lean(),
             models_1.DeliveryAssignment.find({ orderId: { $in: orderIds } }).lean(),
         ]);
-        const enriched = orders.map((o) => ({
-            ...o,
-            items: items.filter((i) => String(i.orderId) === String(o._id)),
-            deliveryAssignment: deliveries.find((d) => String(d.orderId) === String(o._id)) || null,
-        }));
+        const enriched = orders.map((o) => {
+            const safeOrder = { ...o };
+            if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+                delete safeOrder.pickupOtp;
+            }
+            return {
+                ...safeOrder,
+                items: items.filter((i) => String(i.orderId) === String(o._id)),
+                deliveryAssignment: deliveries.find((d) => String(d.orderId) === String(o._id)) || null,
+            };
+        });
         return (0, apiResponse_1.sendSuccess)(res, enriched, 'Shop orders fetched', 200, {
             page,
             limit,
@@ -434,9 +451,14 @@ async function listMyDeliveries(req, res, next) {
         const orderIds = assignments.map((a) => a.orderId?._id).filter(Boolean);
         const items = await models_1.OrderItem.find({ orderId: { $in: orderIds } }).lean();
         const enriched = assignments.map((a) => {
-            const ord = a.orderId;
+            const ord = a.orderId ? { ...a.orderId } : null;
+            if (ord) {
+                delete ord.deliveryOtp;
+                delete ord.pickupOtp;
+            }
             return {
                 ...a,
+                orderId: ord,
                 items: ord ? items.filter((i) => String(i.orderId) === String(ord._id)) : [],
             };
         });

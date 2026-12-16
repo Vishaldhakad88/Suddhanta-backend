@@ -24,26 +24,19 @@ async function addStock(input, session) {
         productId: new mongoose_1.default.Types.ObjectId(input.productId),
         batchNumber,
     };
-    let inv = await models_1.Inventory.findOne(filter).session(session || null);
-    if (!inv) {
-        const [created] = await models_1.Inventory.create([
-            {
-                ...filter,
-                manufacturedDate: input.manufacturedDate || new Date(),
-                expiryDate: input.expiryDate || null,
-                quantityOnHand: input.quantity,
-                quantityReserved: 0,
-                costPrice: input.costPrice ?? 0,
-            },
-        ], session ? { session } : undefined);
-        inv = created;
-    }
-    else {
-        inv = await models_1.Inventory.findOneAndUpdate({ _id: inv._id }, {
-            $inc: { quantityOnHand: input.quantity },
-            ...(input.expiryDate ? { $set: { expiryDate: input.expiryDate } } : {}),
-            ...(input.costPrice !== undefined ? { $set: { costPrice: input.costPrice } } : {}),
-        }, { new: true, session: session || undefined });
+    let inv = await models_1.Inventory.findOneAndUpdate(filter, {
+        $inc: { quantityOnHand: input.quantity },
+        $setOnInsert: {
+            ...filter,
+            manufacturedDate: input.manufacturedDate || new Date(),
+            expiryDate: input.expiryDate || null,
+            quantityReserved: 0,
+            costPrice: input.costPrice ?? 0,
+        },
+        ...(input.costPrice !== undefined ? { $set: { costPrice: input.costPrice } } : {}),
+    }, { new: true, upsert: true, session: session || undefined });
+    if (inv && !inv.expiryDate && input.expiryDate) {
+        inv = await models_1.Inventory.findOneAndUpdate({ _id: inv._id }, { $set: { expiryDate: input.expiryDate } }, { new: true, session: session || undefined });
     }
     if (!inv) {
         throw new apiResponse_1.AppError('Failed to add stock', 500, 'INVENTORY_ERROR');
@@ -67,6 +60,17 @@ async function addStock(input, session) {
     ], session ? { session } : undefined);
     return inv;
 }
+function sortBatchesFEFO(batches) {
+    return [...batches].sort((a, b) => {
+        const expA = a.expiryDate ? new Date(a.expiryDate).getTime() : Number.POSITIVE_INFINITY;
+        const expB = b.expiryDate ? new Date(b.expiryDate).getTime() : Number.POSITIVE_INFINITY;
+        if (expA !== expB)
+            return expA - expB;
+        const crtA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const crtB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return crtA - crtB;
+    });
+}
 async function deductStockFEFO(input, session) {
     if (input.quantity <= 0) {
         throw new apiResponse_1.AppError('Deduction quantity must be positive', 400, 'INVALID_QUANTITY');
@@ -83,9 +87,10 @@ async function deductStockFEFO(input, session) {
         query.batchNumber = input.batchNumber.toUpperCase().trim();
     }
     // FEFO ordering: earliest expiry first, nulls last, then oldest created
-    const batches = await models_1.Inventory.find(query)
-        .sort({ expiryDate: 1, createdAt: 1 })
+    const rawBatches = await models_1.Inventory.find(query)
+        .sort({ createdAt: 1 })
         .session(session || null);
+    const batches = sortBatchesFEFO(rawBatches);
     let remaining = input.quantity;
     const totalAvailable = batches.reduce((sum, b) => sum + Math.max(0, b.quantityOnHand - b.quantityReserved), 0);
     if (totalAvailable < remaining - 1e-6) {
@@ -136,15 +141,16 @@ async function deductStockFEFO(input, session) {
     return allocations;
 }
 async function reserveStockFEFO(params, session) {
-    const batches = await models_1.Inventory.find({
+    const rawBatches = await models_1.Inventory.find({
         organizationId: new mongoose_1.default.Types.ObjectId(params.organizationId),
         locationType: 'SHOP',
         shopId: new mongoose_1.default.Types.ObjectId(params.shopId),
         productId: new mongoose_1.default.Types.ObjectId(params.productId),
         $expr: { $gt: [{ $subtract: ['$quantityOnHand', '$quantityReserved'] }, 0] },
     })
-        .sort({ expiryDate: 1, createdAt: 1 })
+        .sort({ createdAt: 1 })
         .session(session || null);
+    const batches = sortBatchesFEFO(rawBatches);
     const totalAvailable = batches.reduce((sum, b) => sum + Math.max(0, b.quantityOnHand - b.quantityReserved), 0);
     if (totalAvailable < params.quantity - 1e-6) {
         const product = await models_1.Product.findById(params.productId).lean();

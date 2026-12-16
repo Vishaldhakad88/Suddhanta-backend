@@ -129,7 +129,7 @@ async function getInventoryAlerts(req, res, next) {
         const settings = await models_1.BusinessSettings.findOne({ organizationId: req.scope.organizationId }).lean();
         const alertDays = settings?.expiryAlertDays || 3;
         const expiryCutoff = new Date(Date.now() + alertDays * 86400000);
-        const filter = { organizationId: req.scope.organizationId, quantityOnHand: { $gt: 0 } };
+        const filter = { organizationId: req.scope.organizationId, quantityOnHand: { $gte: 0 } };
         if (req.scope.plantId) {
             filter.locationType = 'PLANT';
             filter.plantId = req.scope.plantId;
@@ -143,7 +143,7 @@ async function getInventoryAlerts(req, res, next) {
             .populate('plantId', 'name code')
             .populate('shopId', 'name code')
             .lean();
-        const expiringSoon = items.filter((i) => i.expiryDate && new Date(i.expiryDate) <= expiryCutoff);
+        const expiringSoon = items.filter((i) => i.quantityOnHand > 0 && i.expiryDate && new Date(i.expiryDate) <= expiryCutoff);
         const lowStock = items.filter((i) => {
             const prod = i.productId;
             const threshold = prod?.minStock ?? settings?.lowStockThresholdDefault ?? 10;
@@ -170,13 +170,24 @@ async function adjustStock(req, res, next) {
             shopId = req.scope.shopId;
         }
         else {
-            plantId = data.plantId || null;
-            shopId = data.shopId || null;
-            locationType = shopId ? 'SHOP' : 'PLANT';
+            if (data.shopId) {
+                locationType = 'SHOP';
+                shopId = data.shopId;
+                plantId = null;
+            }
+            else if (data.plantId) {
+                locationType = 'PLANT';
+                plantId = data.plantId;
+                shopId = null;
+            }
             if (!plantId && !shopId)
                 return next(new apiResponse_1.AppError('plantId or shopId required', 400, 'LOCATION_REQUIRED'));
         }
-        const product = await models_1.Product.findById(data.productId).lean();
+        const product = await models_1.Product.findOne({
+            _id: data.productId,
+            organizationId: req.scope.organizationId,
+            isDeleted: false,
+        }).lean();
         if (!product)
             return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
@@ -209,7 +220,7 @@ async function adjustStock(req, res, next) {
                     plantId,
                     shopId,
                     productId: data.productId,
-                    batchNumber: data.batchNumber === 'GENERAL' ? undefined : data.batchNumber,
+                    batchNumber: data.batchNumber,
                     quantity: data.quantity,
                     movementType,
                     referenceType: 'MANUAL_ADJUSTMENT',

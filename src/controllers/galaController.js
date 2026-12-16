@@ -22,6 +22,7 @@ exports.galaAdjustmentSchema = zod_1.z.object({
     actionType: zod_1.z.enum(['OPENING_BALANCE', 'MANUAL_ADJUSTMENT_IN', 'MANUAL_ADJUSTMENT_OUT', 'HANDOVER', 'CLOSING']),
     amount: zod_1.z.coerce.number().min(0),
     reason: zod_1.z.string().min(2),
+    idempotencyKey: zod_1.z.string().optional(),
 });
 exports.createExpenseSchema = zod_1.z.object({
     locationType: zod_1.z.enum(['PLANT', 'SHOP', 'HEAD_OFFICE']).optional(),
@@ -34,6 +35,7 @@ exports.createExpenseSchema = zod_1.z.object({
     paymentMethod: zod_1.z.enum(['CASH', 'UPI', 'BANK']),
     expenseDate: zod_1.z.string().optional(),
     receiptUrl: zod_1.z.string().optional().default(''),
+    idempotencyKey: zod_1.z.string().optional(),
 });
 function resolveGalaLocation(req) {
     if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
@@ -112,8 +114,17 @@ async function listGalaTransactions(req, res, next) {
 async function postGalaAction(req, res, next) {
     try {
         const loc = resolveGalaLocation(req);
-        const { accountType, actionType, amount, reason } = req.body;
+        const { accountType, actionType, amount, reason, idempotencyKey } = req.body;
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
+            if (idempotencyKey) {
+                const existingTx = await models_1.GalaTransaction.findOne({
+                    organizationId: req.scope.organizationId,
+                    idempotencyKey,
+                }).session(session || null);
+                if (existingTx) {
+                    return { transaction: existingTx, duplicatePrevented: true };
+                }
+            }
             const { cashGala, onlineGala } = await (0, galaService_1.ensureLocationGalaAccounts)(req.scope.organizationId, loc.locationType, loc.plantId, loc.shopId, session);
             const account = accountType === constants_1.GALA_TYPES.CASH_GALA ? cashGala : onlineGala;
             if (actionType === 'CLOSING') {
@@ -129,6 +140,7 @@ async function postGalaAction(req, res, next) {
                         plantId: loc.plantId,
                         shopId: loc.shopId,
                         accountType,
+                        idempotencyKey: idempotencyKey || undefined,
                         transactionType: 'CLOSING_SNAPSHOT',
                         direction: 'IN',
                         amount: 0,
@@ -139,6 +151,17 @@ async function postGalaAction(req, res, next) {
                         createdBy: req.user.id,
                     },
                 ], session ? { session } : undefined);
+                await (0, auditService_1.recordAuditLog)({
+                    organizationId: req.scope.organizationId,
+                    actorUserId: req.user.id,
+                    actorRole: req.user.role,
+                    plantId: loc.plantId,
+                    shopId: loc.shopId,
+                    action: 'GALA_CLOSING',
+                    entityType: 'GalaAccount',
+                    entityId: String(account._id),
+                    afterData: { accountType, balance: account.currentBalance, reason },
+                }, session);
                 return { account, transaction: tx };
             }
             if (amount <= 0) {
@@ -151,6 +174,7 @@ async function postGalaAction(req, res, next) {
                 plantId: loc.plantId,
                 shopId: loc.shopId,
                 accountType,
+                idempotencyKey: idempotencyKey || undefined,
                 transactionType: actionType,
                 direction,
                 amount,
@@ -159,7 +183,7 @@ async function postGalaAction(req, res, next) {
                 createdBy: req.user.id,
             }, session);
             if (actionType === 'OPENING_BALANCE') {
-                await models_1.GalaAccount.updateOne({ _id: account._id }, { $inc: { openingBalance: amount } }, session ? { session } : undefined);
+                await models_1.GalaAccount.updateOne({ _id: account._id }, { $set: { openingBalance: Number((account.currentBalance + amount).toFixed(2)) } }, session ? { session } : undefined);
             }
             await (0, auditService_1.recordAuditLog)({
                 organizationId: req.scope.organizationId,
@@ -246,6 +270,17 @@ async function createExpense(req, res, next) {
         }
         const galaType = data.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
         const expense = await (0, transaction_1.runInTransaction)(async (session) => {
+            if (data.idempotencyKey) {
+                const existingExp = await models_1.Expense.findOne({
+                    organizationId: req.scope.organizationId,
+                    ...(shopId ? { shopId } : plantId ? { plantId } : {}),
+                    title: data.title,
+                    amount: data.amount,
+                    description: `[KEY:${data.idempotencyKey}]${data.description ? ' ' + data.description : ''}`,
+                }).session(session || null);
+                if (existingExp)
+                    return existingExp;
+            }
             const [created] = await models_1.Expense.create([
                 {
                     organizationId: req.scope.organizationId,
@@ -254,7 +289,9 @@ async function createExpense(req, res, next) {
                     shopId,
                     category: data.category,
                     title: data.title,
-                    description: data.description || '',
+                    description: data.idempotencyKey
+                        ? `[KEY:${data.idempotencyKey}]${data.description ? ' ' + data.description : ''}`
+                        : data.description || '',
                     amount: data.amount,
                     paymentMethod: data.paymentMethod,
                     galaType,
@@ -270,6 +307,7 @@ async function createExpense(req, res, next) {
                     plantId,
                     shopId,
                     accountType: galaType,
+                    idempotencyKey: data.idempotencyKey ? `EXP:${data.idempotencyKey}` : undefined,
                     transactionType: 'EXPENSE_OUT',
                     direction: 'OUT',
                     amount: data.amount,

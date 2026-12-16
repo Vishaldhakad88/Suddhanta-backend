@@ -17,10 +17,33 @@ router.get("/vapid-public-key", (_req, res) => {
   return res.json({ success: true, publicKey });
 });
 
-router.post("/subscribe", authenticate, async (req, res) => {
+function isValidPushEndpoint(endpoint) {
+  try {
+    const parsed = new URL(String(endpoint));
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal")
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+router.post("/subscribe", authenticate, async (req, res, next) => {
   try {
     const { subscription } = req.body || {};
-    if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+    if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth || !isValidPushEndpoint(subscription.endpoint)) {
       return res.status(400).json({ success: false, message: "Invalid push subscription object." });
     }
 
@@ -40,11 +63,11 @@ router.post("/subscribe", authenticate, async (req, res) => {
 
     return res.json({ success: true });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return next(error);
   }
 });
 
-router.post("/unsubscribe", authenticate, async (req, res) => {
+router.post("/unsubscribe", authenticate, async (req, res, next) => {
   try {
     const { endpoint } = req.body || {};
     if (endpoint) {
@@ -52,11 +75,11 @@ router.post("/unsubscribe", authenticate, async (req, res) => {
     }
     return res.json({ success: true });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return next(error);
   }
 });
 
-router.post("/test", authenticate, async (req, res) => {
+router.post("/test", authenticate, async (req, res, next) => {
   try {
     const result = await sendPushToUser(req.user.id, {
       title: "Suddhanta Dairy",
@@ -66,7 +89,7 @@ router.post("/test", authenticate, async (req, res) => {
     });
     return res.json({ success: true, sent: result.sent });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return next(error);
   }
 });
 

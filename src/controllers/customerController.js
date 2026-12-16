@@ -79,7 +79,7 @@ async function listCustomers(req, res, next) {
             ];
         }
         if (req.query.search) {
-            const rx = new RegExp(String(req.query.search), 'i');
+            const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search)), 'i');
             filter.$and = [{ $or: [{ name: rx }, { phone: rx }, { email: rx }] }];
         }
         const [customers, total] = await Promise.all([
@@ -157,13 +157,20 @@ async function createShopCustomer(req, res, next) {
         next(err);
     }
 }
+async function findScopedCustomer(organizationId, customerId, req, shopId) {
+    const query = {
+        _id: customerId,
+        organizationId,
+    };
+    if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+        query.$or = [{ createdByShopId: shopId }, { 'shopAccounts.shopId': shopId }];
+    }
+    return models_1.Customer.findOne(query).lean();
+}
 async function getCustomerLedger(req, res, next) {
     try {
         const shopId = resolveShopIdForLedger(req);
-        const customer = await models_1.Customer.findOne({
-            _id: req.params.id,
-            organizationId: req.scope.organizationId,
-        }).lean();
+        const customer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
         if (!customer)
             return next(new apiResponse_1.AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND'));
         const shopAccount = customer.shopAccounts?.find((a) => String(a.shopId) === String(shopId)) || {
@@ -174,6 +181,9 @@ async function getCustomerLedger(req, res, next) {
             dueDate: null,
             lastPaymentDate: null,
         };
+        const safeCustomer = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF
+            ? { ...customer, shopAccounts: customer.shopAccounts?.filter((a) => String(a.shopId) === String(shopId)) || [] }
+            : customer;
         const entries = await models_1.CustomerLedger.find({
             organizationId: req.scope.organizationId,
             shopId,
@@ -181,10 +191,24 @@ async function getCustomerLedger(req, res, next) {
         })
             .sort({ createdAt: -1 })
             .lean();
-        const totalPurchase = entries.reduce((s, e) => s + (e.entryType === 'SALE_CREDIT' || e.entryType === 'OPENING' ? e.debitAmount : 0), 0);
-        const totalPaid = entries.reduce((s, e) => s + (e.entryType === 'PAYMENT' ? e.creditAmount : 0), 0);
+        const totalPurchase = Number(entries.reduce((s, e) => {
+            if (e.entryType === 'SALE_CREDIT' || e.entryType === 'OPENING')
+                return s + e.debitAmount;
+            if (e.entryType === 'RETURN_CREDIT')
+                return s - e.creditAmount;
+            if (e.entryType === 'ADJUSTMENT' && e.debitAmount > 0)
+                return s + e.debitAmount;
+            return s;
+        }, 0).toFixed(2));
+        const totalPaid = Number(entries.reduce((s, e) => {
+            if (e.entryType === 'PAYMENT')
+                return s + e.creditAmount;
+            if (e.entryType === 'ADJUSTMENT' && e.creditAmount > 0)
+                return s + e.creditAmount;
+            return s;
+        }, 0).toFixed(2));
         return (0, apiResponse_1.sendSuccess)(res, {
-            customer,
+            customer: safeCustomer,
             shopAccount,
             summary: {
                 totalPurchase,
@@ -201,6 +225,9 @@ async function getCustomerLedger(req, res, next) {
 async function collectCustomerPayment(req, res, next) {
     try {
         const shopId = resolveShopIdForLedger(req);
+        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        if (!scopedCustomer)
+            return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
         const { amount, paymentMethod, note, idempotencyKey } = req.body;
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
             if (idempotencyKey) {
@@ -266,7 +293,7 @@ async function downloadLedgerPdf(req, res, next) {
     try {
         const shopId = resolveShopIdForLedger(req);
         const [customer, shop, entries] = await Promise.all([
-            models_1.Customer.findOne({ _id: req.params.id, organizationId: req.scope.organizationId }).lean(),
+            findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId),
             models_1.Shop.findById(shopId).lean(),
             models_1.CustomerLedger.find({ organizationId: req.scope.organizationId, shopId, customerId: req.params.id }).sort({
                 createdAt: 1,
