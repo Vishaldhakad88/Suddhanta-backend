@@ -50,6 +50,7 @@ exports.assignShopSchema = zod_1.z.object({
 exports.shopRespondSchema = zod_1.z.object({
     action: zod_1.z.enum(['ACCEPT', 'REJECT']),
     rejectionReason: zod_1.z.string().optional(),
+    shopId: zod_1.z.string().optional(),
 });
 exports.upiProofSchema = zod_1.z.object({
     utrNumber: zod_1.z.string().min(6),
@@ -62,6 +63,7 @@ exports.verifyUpiSchema = zod_1.z.object({
 });
 exports.assignDeliverySchema = zod_1.z.object({
     deliveryBoyId: zod_1.z.string().min(1),
+    shopId: zod_1.z.string().optional(),
 });
 exports.confirmCodSchema = zod_1.z.object({
     amountCollected: zod_1.z.coerce.number().positive().optional(),
@@ -83,6 +85,7 @@ exports.deliveryStatusSchema = zod_1.z.object({
 });
 exports.pickupOtpSchema = zod_1.z.object({
     pickupOtp: zod_1.z.string().min(4),
+    shopId: zod_1.z.string().optional(),
 });
 exports.cancelOrderSchema = zod_1.z.object({
     reason: zod_1.z.string().min(2),

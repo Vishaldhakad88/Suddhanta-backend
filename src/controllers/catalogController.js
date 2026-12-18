@@ -34,7 +34,7 @@ exports.productSchema = zod_1.z.object({
     images: zod_1.z.array(zod_1.z.string()).optional().default([]),
     unit: zod_1.z.enum(constants_1.PRODUCT_UNITS),
     packSize: zod_1.z.coerce.number().positive().optional().default(1),
-    purchasePrice: zod_1.z.coerce.number().min(0),
+    purchasePrice: zod_1.z.coerce.number().min(0).optional().default(0),
     defaultSellingPrice: zod_1.z.coerce.number().min(0),
     shopPrices: zod_1.z
         .array(zod_1.z.object({ shopId: zod_1.z.string(), sellingPrice: zod_1.z.coerce.number().min(0) }))
@@ -141,13 +141,47 @@ async function listProducts(req, res, next) {
         ]);
         const shopIdForPrice = req.user?.shopId || req.query.shopId || null;
         const isPublicOrCustomer = !req.user || req.user.role === constants_1.ROLES.CUSTOMER;
+        let makingCostMap = new Map();
+        if (!isPublicOrCustomer && products.length > 0) {
+            const productIds = products.map((p) => p._id);
+            const latestProds = await models_1.Production.aggregate([
+                {
+                    $match: {
+                        organizationId: products[0].organizationId,
+                        productId: { $in: productIds },
+                        status: 'COMPLETED',
+                        costPerUnit: { $gt: 0 },
+                    },
+                },
+                { $sort: { productionDate: -1, createdAt: -1 } },
+                {
+                    $group: {
+                        _id: '$productId',
+                        makingCostPerUnit: { $first: '$costPerUnit' },
+                        lastProductionDate: { $first: '$productionDate' },
+                    },
+                },
+            ]);
+            makingCostMap = new Map(latestProds.map((r) => [String(r._id), r]));
+        }
         const enriched = products.map((p) => {
             const effectiveSellingPrice = (0, models_1.resolveProductPriceForShop)(p, shopIdForPrice);
             if (isPublicOrCustomer) {
                 const { purchasePrice, shopPrices, ...safeProd } = p;
                 return { ...safeProd, effectiveSellingPrice };
             }
-            return { ...p, effectiveSellingPrice };
+            const prodCost = makingCostMap.get(String(p._id));
+            const makingCostPerUnit = prodCost?.makingCostPerUnit ? Number(prodCost.makingCostPerUnit.toFixed(2)) : null;
+            const resolvedPurchasePrice = makingCostPerUnit && makingCostPerUnit > 0 ? makingCostPerUnit : p.purchasePrice;
+            const costSource = makingCostPerUnit && makingCostPerUnit > 0 ? 'MAKING_COST' : resolvedPurchasePrice > 0 ? 'MANUAL' : 'PENDING';
+            return {
+                ...p,
+                purchasePrice: resolvedPurchasePrice,
+                makingCostPerUnit,
+                lastProductionDate: prodCost?.lastProductionDate || null,
+                costSource,
+                effectiveSellingPrice,
+            };
         });
         return (0, apiResponse_1.sendSuccess)(res, enriched, 'Products fetched', 200, {
             page,

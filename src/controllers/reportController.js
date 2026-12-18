@@ -73,7 +73,7 @@ async function getSuperAdminDashboard(req, res, next) {
             models_1.Customer.aggregate([
                 { $match: { organizationId: orgId } },
                 { $unwind: { path: '$shopAccounts', preserveNullAndEmptyArrays: false } },
-                { $group: { _id: null, totalOutstanding: { $sum: '$shopAccounts.currentOutstanding' } } },
+                { $group: { _id: null, totalOutstanding: { $sum: { $cond: [{ $gt: ['$shopAccounts.currentOutstanding', 0] }, '$shopAccounts.currentOutstanding', 0] } } } },
             ]),
             models_1.Expense.aggregate([
                 { $match: { organizationId: orgId, status: 'RECORDED' } },
@@ -287,7 +287,7 @@ async function getShopDashboard(req, res, next) {
                 { $match: { organizationId: orgId } },
                 { $unwind: '$shopAccounts' },
                 { $match: { 'shopAccounts.shopId': shopId } },
-                { $group: { _id: null, total: { $sum: '$shopAccounts.currentOutstanding' } } },
+                { $group: { _id: null, total: { $sum: { $cond: [{ $gt: ['$shopAccounts.currentOutstanding', 0] }, '$shopAccounts.currentOutstanding', 0] } } } },
             ]),
             models_1.Expense.aggregate([
                 { $match: { organizationId: orgId, locationType: 'SHOP', shopId, status: 'RECORDED', expenseDate: { $gte: todayStart } } },
@@ -517,9 +517,10 @@ async function exportReportFile(req, res, next) {
             ],
             createdAt: { $gte: start, $lte: end },
         };
-        if (req.scope.shopId) {
-            filter.shopId = new mongoose_1.default.Types.ObjectId(req.scope.shopId);
-            orderExportFilter.assignedShopId = new mongoose_1.default.Types.ObjectId(req.scope.shopId);
+        const exportShopId = req.scope.shopId || (req.user.role === constants_1.ROLES.SUPER_ADMIN && req.query.shopId ? String(req.query.shopId) : null);
+        if (exportShopId) {
+            filter.shopId = new mongoose_1.default.Types.ObjectId(exportShopId);
+            orderExportFilter.assignedShopId = new mongoose_1.default.Types.ObjectId(exportShopId);
         }
         const [sales, onlineOrders] = await Promise.all([
             models_1.Sale.find(filter).populate('shopId', 'name code').sort({ createdAt: -1 }).lean(),

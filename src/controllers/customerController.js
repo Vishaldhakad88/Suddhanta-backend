@@ -9,6 +9,8 @@ exports.createShopCustomer = createShopCustomer;
 exports.getCustomerLedger = getCustomerLedger;
 exports.collectCustomerPayment = collectCustomerPayment;
 exports.downloadLedgerPdf = downloadLedgerPdf;
+exports.deleteCustomerLedgerEntry = deleteCustomerLedgerEntry;
+exports.deleteShopCustomer = deleteShopCustomer;
 exports.getMyAddresses = getMyAddresses;
 exports.createMyAddress = createMyAddress;
 exports.deleteMyAddress = deleteMyAddress;
@@ -16,6 +18,7 @@ exports.getMyPayments = getMyPayments;
 const mongoose_1 = __importDefault(require("mongoose"));
 const zod_1 = require("zod");
 const models_1 = require("../models");
+const auditService_1 = require("../services/auditService");
 const customerLedgerService_1 = require("../services/customerLedgerService");
 const galaService_1 = require("../services/galaService");
 const apiResponse_1 = require("../utils/apiResponse");
@@ -37,7 +40,8 @@ exports.collectPaymentSchema = zod_1.z.object({
     idempotencyKey: zod_1.z.string().optional(),
     amount: zod_1.z.coerce.number().positive(),
     paymentMethod: zod_1.z.enum(['CASH', 'UPI']),
-    note: zod_1.z.string().optional().default('Customer credit payment'),
+    paymentType: zod_1.z.enum(['PAYMENT', 'ADVANCE']).optional().default('PAYMENT'),
+    note: zod_1.z.string().optional().default(''),
 });
 exports.addressSchema = zod_1.z.object({
     label: zod_1.z.string().default('Home'),
@@ -62,21 +66,21 @@ function resolveShopIdForLedger(req) {
         throw new apiResponse_1.AppError('No shop assigned', 403, 'NO_SHOP_ASSIGNED');
     return req.scope.shopId;
 }
+async function assertShopBelongsToOrg(organizationId, shopId) {
+    const shop = await models_1.Shop.findOne({ _id: shopId, organizationId, isDeleted: false }).select('_id').lean();
+    if (!shop) {
+        throw new apiResponse_1.AppError('Shop not found for this organization', 404, 'SHOP_NOT_FOUND');
+    }
+}
 async function listCustomers(req, res, next) {
     try {
         const { page, limit, skip } = (0, apiResponse_1.parsePagination)(req.query);
-        const filter = { organizationId: req.scope.organizationId };
+        const filter = { organizationId: req.scope.organizationId, isActive: { $ne: false } };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
-            filter.$or = [
-                { createdByShopId: req.scope.shopId },
-                { 'shopAccounts.shopId': req.scope.shopId },
-            ];
+            filter['shopAccounts.shopId'] = req.scope.shopId;
         }
         else if (req.query.shopId) {
-            filter.$or = [
-                { createdByShopId: req.query.shopId },
-                { 'shopAccounts.shopId': req.query.shopId },
-            ];
+            filter['shopAccounts.shopId'] = req.query.shopId;
         }
         if (req.query.search) {
             const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search)), 'i');
@@ -100,6 +104,8 @@ async function listCustomers(req, res, next) {
                 ...(isShopRole ? { shopAccounts: shopAcc ? [shopAcc] : [] } : {}),
                 shopAccount: shopAcc || null,
                 outstandingBalance: totalOutstanding,
+                dueBalance: Number(Math.max(0, totalOutstanding).toFixed(2)),
+                advanceBalance: Number(Math.max(0, -totalOutstanding).toFixed(2)),
             };
         });
         return (0, apiResponse_1.sendSuccess)(res, enriched, 'Customers fetched', 200, {
@@ -116,6 +122,9 @@ async function listCustomers(req, res, next) {
 async function createShopCustomer(req, res, next) {
     try {
         const shopId = resolveShopIdForLedger(req);
+        if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
+            await assertShopBelongsToOrg(req.scope.organizationId, shopId);
+        }
         const { name, phone, email, address, openingBalance, creditLimit, dueDate } = req.body;
         const customer = await (0, transaction_1.runInTransaction)(async (session) => {
             const [created] = await models_1.Customer.create([
@@ -163,9 +172,10 @@ async function findScopedCustomer(organizationId, customerId, req, shopId) {
     const query = {
         _id: customerId,
         organizationId,
+        isActive: { $ne: false },
     };
     if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
-        query.$or = [{ createdByShopId: shopId }, { 'shopAccounts.shopId': shopId }];
+        query['shopAccounts.shopId'] = shopId;
     }
     return models_1.Customer.findOne(query).lean();
 }
@@ -216,6 +226,8 @@ async function getCustomerLedger(req, res, next) {
                 totalPurchase,
                 totalPaid,
                 outstanding: shopAccount.currentOutstanding,
+                dueBalance: Number(Math.max(0, shopAccount.currentOutstanding || 0).toFixed(2)),
+                advanceBalance: Number(Math.max(0, -(shopAccount.currentOutstanding || 0)).toFixed(2)),
             },
             entries,
         });
@@ -227,10 +239,13 @@ async function getCustomerLedger(req, res, next) {
 async function collectCustomerPayment(req, res, next) {
     try {
         const shopId = resolveShopIdForLedger(req);
+        if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
+            await assertShopBelongsToOrg(req.scope.organizationId, shopId);
+        }
         const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
         if (!scopedCustomer)
             return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
-        const { amount, paymentMethod, note, idempotencyKey } = req.body;
+        const { amount, paymentMethod, paymentType, note, idempotencyKey } = req.body;
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
             if (idempotencyKey) {
                 const existing = await models_1.CustomerLedger.findOne({ shopId, idempotencyKey }).session(session || null);
@@ -240,12 +255,11 @@ async function collectCustomerPayment(req, res, next) {
             const freshCustomer = await models_1.Customer.findById(req.params.id).session(session || null).lean();
             const shopAcc = freshCustomer?.shopAccounts?.find((a) => String(a.shopId) === String(shopId));
             const outstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
-            if (outstanding <= 0) {
-                throw new apiResponse_1.AppError('No pending balance due from this customer at this shop', 400, 'NO_PENDING_BALANCE');
-            }
-            if (amount > outstanding + 0.01) {
-                throw new apiResponse_1.AppError(`Payment amount (₹${amount}) cannot exceed outstanding balance (₹${outstanding})`, 400, 'EXCEEDS_OUTSTANDING');
-            }
+            const isAdvanceDeposit = paymentType === 'ADVANCE' || outstanding <= 0 || amount > outstanding + 0.01;
+            const resolvedNote = (note || '').trim() ||
+                (isAdvanceDeposit
+                    ? `Advance / Pre-payment (${paymentMethod})`
+                    : `Udhar payment received (${paymentMethod})`);
             const ledger = await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
                 organizationId: req.scope.organizationId,
                 shopId,
@@ -255,7 +269,7 @@ async function collectCustomerPayment(req, res, next) {
                 referenceType: 'CUSTOMER_PAYMENT',
                 creditAmount: amount,
                 paymentMethod,
-                note: note || `Payment received (${paymentMethod})`,
+                note: resolvedNote,
                 createdBy: req.user.id,
             }, session);
             const galaType = paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
@@ -274,7 +288,7 @@ async function collectCustomerPayment(req, res, next) {
                     status: 'COMPLETED',
                     galaType,
                     collectedBy: req.user.id,
-                    notes: note || 'Customer ledger payment',
+                    notes: resolvedNote,
                     createdBy: req.user.id,
                 },
             ], session ? { session } : undefined);
@@ -289,7 +303,7 @@ async function collectCustomerPayment(req, res, next) {
                 amount,
                 referenceType: 'CUSTOMER_LEDGER',
                 referenceId: String(ledger._id),
-                reason: `Customer payment collected (${paymentMethod})`,
+                reason: `${isAdvanceDeposit ? 'Customer advance' : 'Customer payment'} collected (${paymentMethod})`,
                 createdBy: req.user.id,
             }, session);
             return { ledger, duplicatePrevented: false };
@@ -323,6 +337,156 @@ async function downloadLedgerPdf(req, res, next) {
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename=ledger-${customer.phone}.pdf`);
         return res.send(pdf);
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function deleteCustomerLedgerEntry(req, res, next) {
+    try {
+        const shopId = resolveShopIdForLedger(req);
+        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        if (!scopedCustomer)
+            return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
+        const result = await (0, transaction_1.runInTransaction)(async (session) => {
+            const entry = await models_1.CustomerLedger.findOne({
+                _id: req.params.entryId,
+                organizationId: req.scope.organizationId,
+                shopId,
+                customerId: req.params.id,
+            }).session(session || null);
+            if (!entry) {
+                throw new apiResponse_1.AppError('Ledger entry not found', 404, 'LEDGER_ENTRY_NOT_FOUND');
+            }
+            if (entry.entryType === 'SALE_CREDIT' || entry.entryType === 'RETURN_CREDIT') {
+                throw new apiResponse_1.AppError('POS bill ki entry yahan se delete nahi hogi. Counter Sales se bill Cancel/Return karein taki stock aur hisaab dono sahi reverse hon.', 400, 'SALE_ENTRY_PROTECTED');
+            }
+            if (entry.entryType === 'PAYMENT' && entry.creditAmount > 0) {
+                const galaType = entry.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
+                await (0, galaService_1.recordGalaTransaction)({
+                    organizationId: req.scope.organizationId,
+                    locationType: 'SHOP',
+                    shopId,
+                    accountType: galaType,
+                    idempotencyKey: `REVERSAL:LEDGER_ENTRY:${entry._id}`,
+                    transactionType: 'REVERSAL',
+                    direction: 'OUT',
+                    amount: entry.creditAmount,
+                    referenceType: 'CUSTOMER_LEDGER',
+                    referenceId: String(entry._id),
+                    reason: `Reversed deleted customer entry (${scopedCustomer.name}): ${entry.note || entry.paymentMethod}`,
+                    createdBy: req.user.id,
+                }, session);
+                await models_1.Payment.updateMany({ organizationId: req.scope.organizationId, referenceType: 'CUSTOMER_LEDGER', referenceId: entry._id, status: 'COMPLETED' }, { $set: { status: 'REFUNDED' } }, session ? { session } : undefined);
+            }
+            await models_1.CustomerLedger.deleteOne({ _id: entry._id }, session ? { session } : undefined);
+            // Recalculate chronological running balance for remaining entries at this shop
+            const remaining = await models_1.CustomerLedger.find({
+                organizationId: req.scope.organizationId,
+                shopId,
+                customerId: req.params.id,
+            })
+                .sort({ createdAt: 1, _id: 1 })
+                .session(session || null);
+            let running = 0;
+            for (const row of remaining) {
+                running = Number((running + (row.debitAmount || 0) - (row.creditAmount || 0)).toFixed(2));
+                if (row.balanceAfter !== running) {
+                    row.balanceAfter = running;
+                    await row.save(session ? { session } : undefined);
+                }
+            }
+            const customerDoc = await models_1.Customer.findById(req.params.id).session(session || null);
+            if (customerDoc) {
+                const idx = customerDoc.shopAccounts.findIndex((a) => String(a.shopId) === String(shopId));
+                if (idx !== -1) {
+                    customerDoc.shopAccounts[idx].currentOutstanding = running;
+                    if (entry.entryType === 'OPENING') {
+                        customerDoc.shopAccounts[idx].openingBalance = 0;
+                    }
+                    await customerDoc.save(session ? { session } : undefined);
+                }
+            }
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: req.scope.organizationId,
+                actorUserId: req.user.id,
+                actorRole: req.user.role,
+                shopId,
+                action: 'DELETE_CUSTOMER_LEDGER_ENTRY',
+                entityType: 'CustomerLedger',
+                entityId: String(entry._id),
+                beforeData: {
+                    customerId: entry.customerId,
+                    entryType: entry.entryType,
+                    debitAmount: entry.debitAmount,
+                    creditAmount: entry.creditAmount,
+                    note: entry.note,
+                },
+                afterData: { updatedOutstanding: running },
+            }, session);
+            return { updatedOutstanding: running };
+        });
+        return (0, apiResponse_1.sendSuccess)(res, result, 'Ledger entry deleted & balance/Gala updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function deleteShopCustomer(req, res, next) {
+    try {
+        const shopId = resolveShopIdForLedger(req);
+        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        if (!scopedCustomer)
+            return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
+        await (0, transaction_1.runInTransaction)(async (session) => {
+            const customerDoc = await models_1.Customer.findOne({
+                _id: req.params.id,
+                organizationId: req.scope.organizationId,
+            }).session(session || null);
+            if (!customerDoc) {
+                throw new apiResponse_1.AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND');
+            }
+            const shopAcc = customerDoc.shopAccounts.find((a) => String(a.shopId) === String(shopId));
+            const outstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
+            if (Math.abs(outstanding) > 0.01) {
+                const label = outstanding < 0
+                    ? `Advance ₹${Math.abs(outstanding)}`
+                    : `Udhar ₹${outstanding}`;
+                throw new apiResponse_1.AppError(`Is customer ka abhi ${label} balance hai. Pehle View Ledger me jakar entry delete karein ya balance ₹0 clear karein.`, 400, 'NON_ZERO_BALANCE');
+            }
+            const [hasSales, hasOrders] = await Promise.all([
+                models_1.Sale.exists({ organizationId: req.scope.organizationId, shopId, customerId: customerDoc._id }).session(session || null),
+                models_1.Order.exists({ organizationId: req.scope.organizationId, assignedShopId: shopId, customerId: customerDoc._id }).session(session || null),
+            ]);
+            customerDoc.shopAccounts = customerDoc.shopAccounts.filter((a) => String(a.shopId) !== String(shopId));
+            if (!hasSales && !hasOrders) {
+                await models_1.CustomerLedger.deleteMany({
+                    organizationId: req.scope.organizationId,
+                    shopId,
+                    customerId: customerDoc._id,
+                }, session ? { session } : undefined);
+            }
+            if (!customerDoc.userId && customerDoc.shopAccounts.length === 0 && !hasSales && !hasOrders) {
+                await models_1.Customer.deleteOne({ _id: customerDoc._id }, session ? { session } : undefined);
+            }
+            else {
+                if (!customerDoc.userId && customerDoc.shopAccounts.length === 0) {
+                    customerDoc.isActive = false;
+                }
+                await customerDoc.save(session ? { session } : undefined);
+            }
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: req.scope.organizationId,
+                actorUserId: req.user.id,
+                actorRole: req.user.role,
+                shopId,
+                action: 'DELETE_CUSTOMER_LEDGER',
+                entityType: 'Customer',
+                entityId: String(customerDoc._id),
+                beforeData: { name: customerDoc.name, phone: customerDoc.phone },
+            }, session);
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Customer removed from shop ledger');
     }
     catch (err) {
         next(err);

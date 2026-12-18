@@ -96,7 +96,10 @@ function buildLedgerStatementPdfBuffer(params) {
         doc.fillColor('#1F2937').fontSize(10).font('Helvetica').text(`Shop: ${params.shopName}`);
         doc.text(`Customer: ${params.customerName} (${params.customerPhone})`);
         doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`);
-        doc.font('Helvetica-Bold').text(`Current Outstanding Balance: Rs.${params.outstanding.toFixed(2)}`);
+        const balVal = Number(params.outstanding || 0);
+        doc.font('Helvetica-Bold').text(balVal < 0
+            ? `Current Advance Balance (Pre-Paid): Rs.${Math.abs(balVal).toFixed(2)}`
+            : `Current Outstanding Balance: Rs.${balVal.toFixed(2)}`);
         doc.moveDown(1);
         let y = doc.y;
         doc.rect(40, y, 515, 22).fill('#F0FDF4');
@@ -119,7 +122,8 @@ function buildLedgerStatementPdfBuffer(params) {
             doc.text(entry.note || entry.referenceType || '-', 230, y, { width: 130 });
             doc.text(entry.debitAmount ? `Rs.${entry.debitAmount.toFixed(2)}` : '-', 365, y, { width: 60, align: 'right' });
             doc.text(entry.creditAmount ? `Rs.${entry.creditAmount.toFixed(2)}` : '-', 430, y, { width: 60, align: 'right' });
-            doc.text(`Rs.${entry.balanceAfter.toFixed(2)}`, 495, y, { width: 55, align: 'right' });
+            const bal = Number(entry.balanceAfter || 0);
+            doc.text(`Rs.${Math.abs(bal).toFixed(2)}${bal < 0 ? ' Adv' : bal > 0 ? ' Due' : ''}`, 495, y, { width: 55, align: 'right' });
             y += 18;
         }
         doc.end();

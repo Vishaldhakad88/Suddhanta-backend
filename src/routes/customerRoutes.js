@@ -18,4 +18,6 @@ router.post('/', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, const
 router.get('/:id/ledger', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), customerController_1.getCustomerLedger);
 router.get('/:id/ledger/pdf', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), customerController_1.downloadLedgerPdf);
 router.post('/:id/pay', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), (0, validate_1.validateBody)(customerController_1.collectPaymentSchema), customerController_1.collectCustomerPayment);
+router.delete('/:id/ledger/:entryId', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), customerController_1.deleteCustomerLedgerEntry);
+router.delete('/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), customerController_1.deleteShopCustomer);
 exports.default = router;

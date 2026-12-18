@@ -73,24 +73,6 @@ async function placeOnlineOrder(params) {
                 throw new apiResponse_1.AppError('Delivery address is required for home delivery', 400, 'ADDRESS_REQUIRED');
             }
         }
-        const cleanUtr = params.utrNumber.trim();
-        const existingPendingForOrder = await models_1.PaymentVerification.findOne({
-            organizationId: params.organizationId,
-            orderId: order._id,
-            status: 'SUBMITTED',
-        }).session(session || null);
-        if (existingPendingForOrder) {
-            throw new apiResponse_1.AppError('UPI proof is already submitted and awaiting shop verification', 400, 'PROOF_ALREADY_SUBMITTED');
-        }
-        const duplicateUtr = await models_1.PaymentVerification.findOne({
-            organizationId: params.organizationId,
-            utrNumber: cleanUtr,
-            orderId: { $ne: order._id },
-            status: { $in: ['SUBMITTED', 'VERIFIED'] },
-        }).session(session || null);
-        if (duplicateUtr) {
-            throw new apiResponse_1.AppError('This UTR / Transaction Reference is already used on another order', 409, 'DUPLICATE_UTR');
-        }
         const settings = await models_1.BusinessSettings.findOne({ organizationId: params.organizationId }).session(session || null);
         const taxEnabled = settings?.taxEnabled ?? true;
         let subtotal = 0;
@@ -344,6 +326,9 @@ async function shopRespondToOrder(params) {
             return order;
         }
         // REJECT: Return order to Admin's Unassigned Queue!
+        if ([constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
+            throw new apiResponse_1.AppError('Cannot reject order after online/UPI payment is already verified for your shop. Please cancel the order instead.', 400, 'PAYMENT_ALREADY_VERIFIED');
+        }
         if (!params.rejectionReason?.trim()) {
             throw new apiResponse_1.AppError('Rejection reason is required', 400, 'REJECTION_REASON_REQUIRED');
         }

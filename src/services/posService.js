@@ -37,9 +37,9 @@ async function createCounterSale(input) {
                 return { sale: existing, items, invoice, duplicatePrevented: true };
             }
         }
-        const shop = await models_1.Shop.findOne({ _id: input.shopId, organizationId: input.organizationId, isDeleted: false }).session(session || null);
+        const shop = await models_1.Shop.findOne({ _id: input.shopId, organizationId: input.organizationId, isActive: true, isDeleted: false }).session(session || null);
         if (!shop) {
-            throw new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND');
+            throw new apiResponse_1.AppError('Shop not found or inactive', 404, 'SHOP_NOT_FOUND');
         }
         const settings = await models_1.BusinessSettings.findOne({ organizationId: input.organizationId }).session(session || null);
         const taxEnabled = settings?.taxEnabled ?? true;
@@ -50,10 +50,11 @@ async function createCounterSale(input) {
             customerDoc = await models_1.Customer.findOne({
                 _id: input.customerId,
                 organizationId: input.organizationId,
+                isActive: { $ne: false },
                 $or: [
-                    { createdByShopId: input.shopId },
                     { 'shopAccounts.shopId': input.shopId },
-                    { createdByShopId: null },
+                    { createdByShopId: input.shopId },
+                    { userId: { $ne: null } },
                 ],
             }).session(session || null);
             if (!customerDoc) {
@@ -159,12 +160,20 @@ async function createCounterSale(input) {
                 throw new apiResponse_1.AppError('Unpaid balance requires a customer account for Udhar', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
             }
         }
+        let ledgerNoteSuffix = 'Credit purchase';
         if (creditAmount > 0 && customerDoc) {
             const shopAcc = customerDoc.shopAccounts?.find((a) => String(a.shopId) === String(input.shopId));
-            const nextOutstanding = Number(((shopAcc?.currentOutstanding || 0) + creditAmount).toFixed(2));
+            const prevOutstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
+            const nextOutstanding = Number((prevOutstanding + creditAmount).toFixed(2));
             const creditLimit = shopAcc?.creditLimit ?? 5000;
-            if (creditLimit > 0 && nextOutstanding > creditLimit + 0.01) {
+            if (nextOutstanding > 0 && nextOutstanding > creditLimit + 0.01) {
                 throw new apiResponse_1.AppError(`Credit limit (₹${creditLimit}) exceeded. Current + New Udhar = ₹${nextOutstanding}`, 400, 'CREDIT_LIMIT_EXCEEDED');
+            }
+            if (prevOutstanding < 0 && nextOutstanding <= 0) {
+                ledgerNoteSuffix = 'Advance / Pre-paid deduction';
+            }
+            else if (prevOutstanding < 0 && nextOutstanding > 0) {
+                ledgerNoteSuffix = 'Advance used + Udhar';
             }
         }
         const paidAmount = Number((cashPaid + onlinePaid).toFixed(2));
@@ -314,7 +323,7 @@ async function createCounterSale(input) {
                 referenceId: String(sale._id),
                 debitAmount: creditAmount,
                 paymentMethod: input.paymentMethod,
-                note: `Credit purchase Invoice ${invoiceNumber}`,
+                note: `${ledgerNoteSuffix} Invoice ${invoiceNumber}`,
                 createdBy: input.userId,
             }, session);
         }
@@ -373,6 +382,15 @@ async function cancelOrReturnSale(params) {
                 reason: `${params.mode}: ${params.reason}`,
                 createdBy: params.userId,
             }, session);
+            if (item.batchNumber) {
+                await models_1.ProductionBatch.updateOne({
+                    organizationId: params.organizationId,
+                    locationType: 'SHOP',
+                    shopId: params.shopId,
+                    productId: item.productId,
+                    batchNumber: item.batchNumber,
+                }, { $inc: { remainingQuantity: item.quantity }, $set: { status: 'ACTIVE' } }, session ? { session } : undefined);
+            }
         }
         // Reverse Cash Gala if paid in cash
         if (sale.cashPaidAmount > 0) {
