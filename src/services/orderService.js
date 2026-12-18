@@ -31,7 +31,11 @@ async function placeOnlineOrder(params) {
     }
     return (0, transaction_1.runInTransaction)(async (session) => {
         if (params.idempotencyKey) {
-            const existing = await models_1.Order.findOne({ idempotencyKey: params.idempotencyKey }).session(session || null);
+            const existing = await models_1.Order.findOne({
+                organizationId: params.organizationId,
+                customerId: params.customerId,
+                idempotencyKey: params.idempotencyKey,
+            }).session(session || null);
             if (existing) {
                 const items = await models_1.OrderItem.find({ orderId: existing._id }).session(session || null);
                 return { order: existing, items, duplicatePrevented: true };
@@ -68,6 +72,24 @@ async function placeOnlineOrder(params) {
             if (!addressSnapshot || !addressSnapshot.line1) {
                 throw new apiResponse_1.AppError('Delivery address is required for home delivery', 400, 'ADDRESS_REQUIRED');
             }
+        }
+        const cleanUtr = params.utrNumber.trim();
+        const existingPendingForOrder = await models_1.PaymentVerification.findOne({
+            organizationId: params.organizationId,
+            orderId: order._id,
+            status: 'SUBMITTED',
+        }).session(session || null);
+        if (existingPendingForOrder) {
+            throw new apiResponse_1.AppError('UPI proof is already submitted and awaiting shop verification', 400, 'PROOF_ALREADY_SUBMITTED');
+        }
+        const duplicateUtr = await models_1.PaymentVerification.findOne({
+            organizationId: params.organizationId,
+            utrNumber: cleanUtr,
+            orderId: { $ne: order._id },
+            status: { $in: ['SUBMITTED', 'VERIFIED'] },
+        }).session(session || null);
+        if (duplicateUtr) {
+            throw new apiResponse_1.AppError('This UTR / Transaction Reference is already used on another order', 409, 'DUPLICATE_UTR');
         }
         const settings = await models_1.BusinessSettings.findOne({ organizationId: params.organizationId }).session(session || null);
         const taxEnabled = settings?.taxEnabled ?? true;
@@ -381,6 +403,24 @@ async function submitUpiPaymentProof(params) {
         if (order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.VERIFIED || order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.PAID) {
             throw new apiResponse_1.AppError('Payment is already verified', 400, 'ALREADY_VERIFIED');
         }
+        const cleanUtr = params.utrNumber.trim();
+        const existingPendingForOrder = await models_1.PaymentVerification.findOne({
+            organizationId: params.organizationId,
+            orderId: order._id,
+            status: 'SUBMITTED',
+        }).session(session || null);
+        if (existingPendingForOrder) {
+            throw new apiResponse_1.AppError('UPI proof is already submitted and awaiting shop verification', 400, 'PROOF_ALREADY_SUBMITTED');
+        }
+        const duplicateUtr = await models_1.PaymentVerification.findOne({
+            organizationId: params.organizationId,
+            utrNumber: cleanUtr,
+            orderId: { $ne: order._id },
+            status: { $in: ['SUBMITTED', 'VERIFIED'] },
+        }).session(session || null);
+        if (duplicateUtr) {
+            throw new apiResponse_1.AppError('This UTR / Transaction Reference is already used on another order', 409, 'DUPLICATE_UTR');
+        }
         const settings = await models_1.BusinessSettings.findOne({ organizationId: params.organizationId }).session(session || null);
         let shopUpiId = settings?.upiId || 'suddhantadairy@upi';
         if (order.assignedShopId) {
@@ -427,6 +467,9 @@ async function verifyUpiPayment(params) {
         if (order.orderStatus === constants_1.ORDER_STATUS.CANCELLED) {
             throw new apiResponse_1.AppError('Cannot verify payment for a cancelled order', 400, 'ORDER_CANCELLED');
         }
+        if (order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.VERIFIED || order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.PAID) {
+            throw new apiResponse_1.AppError('Payment for this order is already verified', 400, 'ALREADY_VERIFIED');
+        }
         if (params.reviewerRole !== constants_1.ROLES.SUPER_ADMIN &&
             String(order.assignedShopId) !== String(params.reviewerShopId)) {
             throw new apiResponse_1.AppError('You can only verify payments for your assigned shop orders', 403, 'FORBIDDEN');
@@ -441,6 +484,12 @@ async function verifyUpiPayment(params) {
             await order.save(session ? { session } : undefined);
             return { verification, order };
         }
+        await models_1.PaymentVerification.updateMany({
+            organizationId: params.organizationId,
+            orderId: order._id,
+            _id: { $ne: verification._id },
+            status: 'SUBMITTED',
+        }, { $set: { status: 'REJECTED', reviewNote: 'Superseded by verified payment' } }, session ? { session } : undefined);
         if (!order.assignedShopId) {
             throw new apiResponse_1.AppError('Order must be assigned to a Shop before verifying UPI payment into Shop Online Gala', 400, 'SHOP_ASSIGNMENT_REQUIRED');
         }
@@ -526,11 +575,13 @@ async function assignDeliveryBoyToOrder(params) {
         const deliveryUser = await models_1.User.findOne({
             _id: params.deliveryBoyId,
             organizationId: params.organizationId,
+            shopId: params.shopId,
             role: constants_1.ROLES.DELIVERY_BOY,
             isActive: true,
+            isDeleted: false,
         }).session(session || null);
         if (!deliveryUser)
-            throw new apiResponse_1.AppError('Delivery boy not found or inactive', 404, 'DELIVERY_BOY_NOT_FOUND');
+            throw new apiResponse_1.AppError('Delivery boy not found for this shop or inactive', 404, 'DELIVERY_BOY_NOT_FOUND');
         let deliveryAssignment = await models_1.DeliveryAssignment.findOne({ orderId: order._id }).session(session || null);
         if (!deliveryAssignment) {
             const [created] = await models_1.DeliveryAssignment.create([
@@ -590,6 +641,18 @@ async function updateDeliveryProgress(params) {
         if ([constants_1.DELIVERY_STATUS.DELIVERED, constants_1.DELIVERY_STATUS.FAILED, constants_1.DELIVERY_STATUS.RETURNED].includes(assignment.status)) {
             throw new apiResponse_1.AppError(`Delivery assignment is already closed (${assignment.status})`, 400, 'INVALID_DELIVERY_STATUS');
         }
+        const statusOrderRank = {
+            [constants_1.DELIVERY_STATUS.ASSIGNED]: 1,
+            [constants_1.DELIVERY_STATUS.ACCEPTED]: 2,
+            [constants_1.DELIVERY_STATUS.PICKED_UP]: 3,
+            [constants_1.DELIVERY_STATUS.OUT_FOR_DELIVERY]: 4,
+            [constants_1.DELIVERY_STATUS.DELIVERED]: 5,
+            [constants_1.DELIVERY_STATUS.FAILED]: 5,
+            [constants_1.DELIVERY_STATUS.RETURNED]: 5,
+        };
+        if ((statusOrderRank[params.status] || 0) < (statusOrderRank[assignment.status] || 0)) {
+            throw new apiResponse_1.AppError(`Cannot move delivery status backward from ${assignment.status} to ${params.status}`, 400, 'INVALID_DELIVERY_TRANSITION');
+        }
         assignment.status = params.status;
         if (params.notes)
             assignment.notes = params.notes;
@@ -610,7 +673,11 @@ async function updateDeliveryProgress(params) {
             assignment.otpVerified = true;
             assignment.deliveredAt = new Date();
             if (order.paymentMethod === 'COD') {
-                assignment.codAmountCollected = params.codAmountCollected ?? order.totalAmount;
+                const collected = params.codAmountCollected ?? order.totalAmount;
+                if (Math.abs(collected - order.totalAmount) > 0.01) {
+                    throw new apiResponse_1.AppError(`COD collected amount (${collected}) must match order total (${order.totalAmount})`, 400, 'INVALID_COD_AMOUNT');
+                }
+                assignment.codAmountCollected = collected;
             }
             await (0, inventoryService_1.commitOrderReservations)({
                 organizationId: params.organizationId,
@@ -630,6 +697,26 @@ async function updateDeliveryProgress(params) {
                 createdBy: params.deliveryBoyId,
                 reason: `Delivery ${params.status.toLowerCase()}: ${assignment.failureReason}`,
             }, session);
+            if (order.assignedShopId &&
+                [constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
+                const galaType = order.paymentMethod === 'UPI' ? constants_1.GALA_TYPES.ONLINE_GALA : constants_1.GALA_TYPES.CASH_GALA;
+                await (0, galaService_1.recordGalaTransaction)({
+                    organizationId: params.organizationId,
+                    locationType: 'SHOP',
+                    shopId: String(order.assignedShopId),
+                    accountType: galaType,
+                    idempotencyKey: `REVERSAL:ORDER:${order._id}`,
+                    transactionType: 'REVERSAL',
+                    direction: 'OUT',
+                    amount: order.totalAmount,
+                    referenceType: 'ORDER',
+                    referenceId: String(order._id),
+                    reason: `Refund reversal for ${params.status.toLowerCase()} Order ${order.orderNumber}: ${assignment.failureReason}`,
+                    createdBy: params.deliveryBoyId,
+                }, session);
+                await models_1.Payment.updateMany({ organizationId: params.organizationId, referenceType: 'ORDER', referenceId: order._id }, { $set: { status: 'REFUNDED' } }, session ? { session } : undefined);
+                order.paymentStatus = constants_1.ORDER_PAYMENT_STATUS.REFUNDED;
+            }
             order.orderStatus = constants_1.ORDER_STATUS.CANCELLED;
             order.cancellationReason = assignment.failureReason;
         }
@@ -663,8 +750,20 @@ async function confirmCodDeliveryCollection(params) {
         if (order.paymentMethod !== 'COD') {
             throw new apiResponse_1.AppError('Order payment method is not COD', 400, 'NOT_COD_ORDER');
         }
-        if ([constants_1.ORDER_STATUS.PLACED, constants_1.ORDER_STATUS.ASSIGNED, constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED].includes(order.orderStatus)) {
-            throw new apiResponse_1.AppError(`Cannot confirm COD collection in order status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
+        if (order.fulfillmentType !== 'DELIVERY') {
+            throw new apiResponse_1.AppError('COD delivery confirmation applies only to home delivery orders', 400, 'INVALID_FULFILLMENT');
+        }
+        if (order.orderStatus !== constants_1.ORDER_STATUS.DELIVERED && order.orderStatus !== constants_1.ORDER_STATUS.COMPLETED) {
+            throw new apiResponse_1.AppError(`Order must be DELIVERED before confirming COD cash collection (current: ${order.orderStatus})`, 400, 'INVALID_ORDER_STATUS');
+        }
+        if (order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.PAID) {
+            const existingPaid = await models_1.Payment.findOne({
+                organizationId: params.organizationId,
+                referenceType: 'ORDER',
+                referenceId: order._id,
+                status: 'COMPLETED',
+            }).session(session || null);
+            return { order, payment: existingPaid, duplicatePrevented: true };
         }
         const amount = params.amountCollected ?? order.totalAmount;
         if (Math.abs(amount - order.totalAmount) > 0.01) {
@@ -877,17 +976,22 @@ async function cancelOrder(params) {
             _id: params.orderId,
             organizationId: params.organizationId,
         };
-        if (params.actorRole === constants_1.ROLES.CUSTOMER && params.customerId) {
+        if (params.actorRole === constants_1.ROLES.CUSTOMER) {
+            if (!params.customerId) {
+                throw new apiResponse_1.AppError('Customer profile not found', 403, 'FORBIDDEN');
+            }
             query.customerId = params.customerId;
         }
-        else if ((params.actorRole === constants_1.ROLES.SHOP_ADMIN || params.actorRole === constants_1.ROLES.SHOP_STAFF) &&
-            params.shopId) {
+        else if (params.actorRole === constants_1.ROLES.SHOP_ADMIN || params.actorRole === constants_1.ROLES.SHOP_STAFF) {
+            if (!params.shopId) {
+                throw new apiResponse_1.AppError('No shop assigned', 403, 'NO_SHOP_ASSIGNED');
+            }
             query.assignedShopId = params.shopId;
         }
         const order = await models_1.Order.findOne(query).session(session || null);
         if (!order)
             throw new apiResponse_1.AppError('Order not found', 404, 'ORDER_NOT_FOUND');
-        if ([constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED, constants_1.ORDER_STATUS.CANCELLED].includes(order.orderStatus)) {
+        if ([constants_1.ORDER_STATUS.OUT_FOR_DELIVERY, constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED, constants_1.ORDER_STATUS.CANCELLED].includes(order.orderStatus)) {
             throw new apiResponse_1.AppError(`Order cannot be cancelled in status ${order.orderStatus}`, 400, 'CANNOT_CANCEL');
         }
         await (0, inventoryService_1.releaseOrderReservations)({
@@ -921,6 +1025,7 @@ async function cancelOrder(params) {
         order.cancellationReason = params.reason;
         order.cancelledBy = new mongoose_1.default.Types.ObjectId(params.actorUserId);
         await order.save(session ? { session } : undefined);
+        await models_1.DeliveryAssignment.updateMany({ orderId: order._id, status: { $nin: [constants_1.DELIVERY_STATUS.DELIVERED, constants_1.DELIVERY_STATUS.FAILED, constants_1.DELIVERY_STATUS.RETURNED] } }, { $set: { status: constants_1.DELIVERY_STATUS.FAILED, failureReason: params.reason || 'Order cancelled' } }, session ? { session } : undefined);
         await models_1.OrderStatusHistory.create([
             {
                 organizationId: params.organizationId,

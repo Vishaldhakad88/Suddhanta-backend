@@ -15,12 +15,18 @@ const models_1 = require("../models");
 const apiResponse_1 = require("../utils/apiResponse");
 const constants_1 = require("../utils/constants");
 function getDateRange(query) {
-    const end = query.endDate ? new Date(String(query.endDate)) : new Date();
-    end.setHours(23, 59, 59, 999);
-    const start = query.startDate
-        ? new Date(String(query.startDate))
-        : new Date(end.getTime() - 29 * 86400000);
-    start.setHours(0, 0, 0, 0);
+    const todayIstStr = toIstDateKey(new Date());
+    const endStr = query.endDate ? String(query.endDate).slice(0, 10) : todayIstStr;
+    const end = new Date(`${endStr}T23:59:59.999+05:30`);
+    if (Number.isNaN(end.getTime())) {
+        throw new apiResponse_1.AppError('Invalid endDate', 400, 'INVALID_DATE_RANGE');
+    }
+    const defaultStartStr = toIstDateKey(new Date(end.getTime() - 29 * 86400000));
+    const startStr = query.startDate ? String(query.startDate).slice(0, 10) : defaultStartStr;
+    const start = new Date(`${startStr}T00:00:00.000+05:30`);
+    if (Number.isNaN(start.getTime())) {
+        throw new apiResponse_1.AppError('Invalid startDate', 400, 'INVALID_DATE_RANGE');
+    }
     return { start, end };
 }
 function toIstDateKey(date) {
@@ -41,7 +47,7 @@ async function getSuperAdminDashboard(req, res, next) {
                 { orderStatus: { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
             ],
         };
-        const [totalPlants, totalShops, totalStaff, totalCustomers, todayCounterAgg, todayOnlineAgg, galaAccounts, customersWithBalance, expensesAgg, purchasesAgg, productionAgg, stockAgg, dailyCounterTrend, dailyOnlineTrend, shopSalesAgg, topProductsAgg, expenseCatAgg, unassignedOrdersCount,] = await Promise.all([
+        const [totalPlants, totalShops, totalStaff, totalCustomers, todayCounterAgg, todayOnlineAgg, galaAccounts, customersWithBalance, expensesAgg, purchasesAgg, productionAgg, stockAgg, dailyCounterTrend, dailyOnlineTrend, shopSalesAgg, topProductsAgg, expenseCatAgg, unassignedOrdersCount, milkAllAgg, milkTodayAgg, freshMilkProducts] = await Promise.all([
             models_1.Plant.countDocuments({ organizationId: orgId, isDeleted: false }),
             models_1.Shop.countDocuments({ organizationId: orgId, isDeleted: false }),
             models_1.User.countDocuments({
@@ -83,7 +89,7 @@ async function getSuperAdminDashboard(req, res, next) {
             ]),
             models_1.Inventory.aggregate([
                 { $match: { organizationId: orgId } },
-                { $group: { _id: null, totalQty: { $sum: '$quantityOnHand' } } },
+                { $group: { _id: null, totalQty: { $sum: { $subtract: ['$quantityOnHand', '$quantityReserved'] } } } },
             ]),
             models_1.Sale.aggregate([
                 { $match: { organizationId: orgId, status: 'COMPLETED', createdAt: { $gte: last14Start } } },
@@ -135,7 +141,27 @@ async function getSuperAdminDashboard(req, res, next) {
                 assignedShopId: null,
                 orderStatus: { $in: [constants_1.ORDER_STATUS.PLACED, constants_1.ORDER_STATUS.REJECTED] },
             }),
+            models_1.MilkCollection.aggregate([
+                { $match: { organizationId: orgId, qualityStatus: 'ACCEPTED' } },
+                { $group: { _id: null, totalLitres: { $sum: '$quantityLitres' }, fatWeight: { $sum: { $multiply: ['$fatPercent', '$quantityLitres'] } } } },
+            ]),
+            models_1.MilkCollection.aggregate([
+                { $match: { organizationId: orgId, qualityStatus: 'ACCEPTED', collectionDate: { $gte: todayStart } } },
+                { $group: { _id: null, totalLitres: { $sum: '$quantityLitres' }, fatWeight: { $sum: { $multiply: ['$fatPercent', '$quantityLitres'] } } } },
+            ]),
+            models_1.Product.find({ organizationId: orgId, isDeleted: false, sectionTag: 'FRESH_MILK' }).select('_id').lean(),
         ]);
+        const freshMilkIds = freshMilkProducts.map((p) => p._id);
+        const milkTankAgg = freshMilkIds.length
+            ? await models_1.Inventory.aggregate([
+                { $match: { organizationId: orgId, productId: { $in: freshMilkIds } } },
+                { $group: { _id: null, available: { $sum: { $subtract: ['$quantityOnHand', '$quantityReserved'] } } } },
+            ])
+            : [];
+        const allMilkLitres = milkAllAgg[0]?.totalLitres || 0;
+        const todayMilkLitres = milkTodayAgg[0]?.totalLitres || 0;
+        const avgMilkFat = allMilkLitres > 0 ? Number(((milkAllAgg[0]?.fatWeight || 0) / allMilkLitres).toFixed(2)) : 0;
+        const todayAvgFat = todayMilkLitres > 0 ? Number(((milkTodayAgg[0]?.fatWeight || 0) / todayMilkLitres).toFixed(2)) : 0;
         const cashCollection = galaAccounts
             .filter((g) => g.accountType === constants_1.GALA_TYPES.CASH_GALA)
             .reduce((s, g) => s + g.currentBalance, 0);
@@ -179,7 +205,11 @@ async function getSuperAdminDashboard(req, res, next) {
                 totalExpenses: expensesAgg[0]?.total || 0,
                 totalPurchase: purchasesAgg[0]?.total || 0,
                 totalProduction: productionAgg[0]?.total || 0,
-                availableStock: stockAgg[0]?.totalQty || 0,
+                availableStock: Math.max(0, Number((stockAgg[0]?.totalQty || 0).toFixed(2))),
+                rawMilkStock: Number(Math.max(0, milkTankAgg[0]?.available || 0).toFixed(2)),
+                todayMilkCollection: Number(todayMilkLitres.toFixed(2)),
+                avgMilkFat,
+                todayAvgFat,
                 unassignedOrdersCount,
             },
             charts: {
@@ -203,11 +233,12 @@ async function getShopDashboard(req, res, next) {
         const shopIdStr = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.query.shopId : req.scope.shopId;
         if (!shopIdStr)
             return next(new apiResponse_1.AppError('shopId required', 400, 'SHOP_REQUIRED'));
+        if (!mongoose_1.default.Types.ObjectId.isValid(String(shopIdStr)))
+            return next(new apiResponse_1.AppError('Invalid shopId', 400, 'INVALID_ID'));
         const shopId = new mongoose_1.default.Types.ObjectId(shopIdStr);
         const orgId = new mongoose_1.default.Types.ObjectId(req.scope.organizationId);
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        const [todayCounterAgg, todayOnlineAgg, galas, stockAgg, totalOrders, pendingOrders, completedOrders, expensesAgg, outstandingAgg, todayExpensesAgg,] = await Promise.all([
+        const todayStart = new Date(`${toIstDateKey(new Date())}T00:00:00.000+05:30`);
+        const [todayCounterAgg, todayOnlineAgg, galas, stockAgg, totalOrders, pendingOrders, completedOrders, expensesAgg, outstandingAgg, todayExpensesAgg, shopMilkTodayAgg, shopMilkAllAgg, freshMilkProducts, farmerDuesAgg,] = await Promise.all([
             models_1.Sale.aggregate([
                 { $match: { organizationId: orgId, shopId, status: 'COMPLETED', createdAt: { $gte: todayStart } } },
                 { $group: { _id: null, total: { $sum: '$totalAmount' } } },
@@ -262,12 +293,36 @@ async function getShopDashboard(req, res, next) {
                 { $match: { organizationId: orgId, locationType: 'SHOP', shopId, status: 'RECORDED', expenseDate: { $gte: todayStart } } },
                 { $group: { _id: null, total: { $sum: '$amount' } } },
             ]),
+            models_1.MilkCollection.aggregate([
+                { $match: { organizationId: orgId, shopId, qualityStatus: 'ACCEPTED', collectionDate: { $gte: todayStart } } },
+                { $group: { _id: null, totalLitres: { $sum: '$quantityLitres' }, fatWeight: { $sum: { $multiply: ['$fatPercent', '$quantityLitres'] } } } },
+            ]),
+            models_1.MilkCollection.aggregate([
+                { $match: { organizationId: orgId, shopId, qualityStatus: 'ACCEPTED' } },
+                { $group: { _id: null, totalLitres: { $sum: '$quantityLitres' }, fatWeight: { $sum: { $multiply: ['$fatPercent', '$quantityLitres'] } } } },
+            ]),
+            models_1.Product.find({ organizationId: orgId, isDeleted: false, sectionTag: 'FRESH_MILK' }).select('_id').lean(),
+            models_1.Supplier.aggregate([
+                { $match: { organizationId: orgId, shopId, supplierType: 'FARMER' } },
+                { $group: { _id: null, totalDue: { $sum: '$currentPayable' } } },
+            ]),
         ]);
+        const freshMilkIds = freshMilkProducts.map((p) => p._id);
+        const shopMilkTankAgg = freshMilkIds.length
+            ? await models_1.Inventory.aggregate([
+                { $match: { organizationId: orgId, locationType: 'SHOP', shopId, productId: { $in: freshMilkIds } } },
+                { $group: { _id: null, available: { $sum: { $subtract: ['$quantityOnHand', '$quantityReserved'] } } } },
+            ])
+            : [];
         const counterSales = todayCounterAgg[0]?.total || 0;
         const onlineSales = todayOnlineAgg[0]?.total || 0;
         const cashCollection = galas.find((g) => g.accountType === constants_1.GALA_TYPES.CASH_GALA)?.currentBalance || 0;
         const onlineCollection = galas.find((g) => g.accountType === constants_1.GALA_TYPES.ONLINE_GALA)?.currentBalance || 0;
         const todayExp = todayExpensesAgg[0]?.total || 0;
+        const todayMilkLitres = shopMilkTodayAgg[0]?.totalLitres || 0;
+        const allShopMilkLitres = shopMilkAllAgg[0]?.totalLitres || 0;
+        const avgMilkFat = allShopMilkLitres > 0 ? Number(((shopMilkAllAgg[0]?.fatWeight || 0) / allShopMilkLitres).toFixed(2)) : 0;
+        const todayAvgFat = todayMilkLitres > 0 ? Number(((shopMilkTodayAgg[0]?.fatWeight || 0) / todayMilkLitres).toFixed(2)) : 0;
         return (0, apiResponse_1.sendSuccess)(res, {
             todaysTotalSales: Number((counterSales + onlineSales).toFixed(2)),
             counterSales,
@@ -275,6 +330,11 @@ async function getShopDashboard(req, res, next) {
             cashCollection,
             onlineCollection,
             availableStock: stockAgg[0]?.totalQty || 0,
+            todayMilkCollection: Number(todayMilkLitres.toFixed(2)),
+            rawMilkStock: Number(Math.max(0, shopMilkTankAgg[0]?.available || 0).toFixed(2)),
+            avgMilkFat,
+            todayAvgFat,
+            farmerPendingDues: Number((farmerDuesAgg[0]?.totalDue || 0).toFixed(2)),
             totalOrders,
             pendingOrders,
             completedOrders,
@@ -322,7 +382,7 @@ async function getComprehensiveReport(req, res, next) {
             expenseFilter.shopId = shopId;
             purchaseFilter.shopId = shopId;
         }
-        const [salesAgg, ordersAgg, expensesAgg, purchasesAgg, productSales, deliveriesAgg] = await Promise.all([
+        const [salesAgg, ordersAgg, expensesAgg, purchasesAgg, milkProcurementAgg, productSales, deliveriesAgg] = await Promise.all([
             models_1.Sale.aggregate([
                 { $match: saleFilter },
                 {
@@ -346,7 +406,12 @@ async function getComprehensiveReport(req, res, next) {
                         paidRevenue: {
                             $sum: {
                                 $cond: [
-                                    { $in: ['$paymentStatus', [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED]] },
+                                    {
+                                        $or: [
+                                            { $in: ['$paymentStatus', [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED]] },
+                                            { $in: ['$orderStatus', [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED]] },
+                                        ],
+                                    },
                                     '$totalAmount',
                                     0,
                                 ],
@@ -362,6 +427,17 @@ async function getComprehensiveReport(req, res, next) {
             models_1.Purchase.aggregate([
                 { $match: purchaseFilter },
                 { $group: { _id: null, total: { $sum: '$totalAmount' }, count: { $sum: 1 } } },
+            ]),
+            models_1.MilkCollection.aggregate([
+                {
+                    $match: {
+                        organizationId: orgId,
+                        qualityStatus: 'ACCEPTED',
+                        ...(shopId ? { shopId } : {}),
+                        collectionDate: { $gte: start, $lte: end },
+                    },
+                },
+                { $group: { _id: null, total: { $sum: '$totalAmount' }, litres: { $sum: '$quantityLitres' } } },
             ]),
             models_1.SaleItem.aggregate([
                 {
@@ -392,7 +468,8 @@ async function getComprehensiveReport(req, res, next) {
         const onlineRevenue = ordersAgg[0]?.paidRevenue || 0;
         const totalExpenses = expensesAgg.reduce((s, e) => s + e.total, 0);
         const totalPurchases = purchasesAgg[0]?.total || 0;
-        const netProfit = Number((counterRevenue + onlineRevenue - totalExpenses - totalPurchases).toFixed(2));
+        const totalMilkProcurement = Number((milkProcurementAgg[0]?.total || 0).toFixed(2));
+        const netProfit = Number((counterRevenue + onlineRevenue - totalExpenses - totalPurchases - totalMilkProcurement).toFixed(2));
         return (0, apiResponse_1.sendSuccess)(res, {
             period: { start, end },
             salesSummary: {
@@ -407,7 +484,8 @@ async function getComprehensiveReport(req, res, next) {
             },
             profitLoss: {
                 totalRevenue: Number((counterRevenue + onlineRevenue).toFixed(2)),
-                totalPurchases,
+                totalPurchases: Number((totalPurchases + totalMilkProcurement).toFixed(2)),
+                totalMilkProcurement,
                 totalExpenses,
                 netProfit,
             },
@@ -472,22 +550,23 @@ async function exportReportFile(req, res, next) {
             })),
         ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         if (format === 'pdf') {
-            const doc = new pdfkit_1.default({ size: 'A4', margin: 40 });
-            const chunks = [];
-            doc.on('data', (c) => chunks.push(c));
-            doc.on('end', () => {
-                res.setHeader('Content-Type', 'application/pdf');
-                res.setHeader('Content-Disposition', 'attachment; filename=suddhanta-sales-report.pdf');
-                res.send(Buffer.concat(chunks));
+            const pdfBuffer = await new Promise((resolve, reject) => {
+                const doc = new pdfkit_1.default({ size: 'A4', margin: 40 });
+                const chunks = [];
+                doc.on('data', (c) => chunks.push(c));
+                doc.on('end', () => resolve(Buffer.concat(chunks)));
+                doc.on('error', reject);
+                doc.fillColor('#166534').fontSize(16).font('Helvetica-Bold').text('SUDDHANTA DAIRY — SALES REPORT (COUNTER + ONLINE)');
+                doc.fillColor('#1F2937').fontSize(9).font('Helvetica').text(`Period: ${start.toLocaleDateString('en-IN')} to ${end.toLocaleDateString('en-IN')}`);
+                doc.moveDown(1);
+                for (const row of rowsToExport) {
+                    doc.text(`${new Date(row.createdAt).toLocaleDateString('en-IN')} | [${row.channel}] ${row.ref} | ${row.shopName} | ${row.customerName} | ${row.method} | Rs.${row.total.toFixed(2)}`);
+                }
+                doc.end();
             });
-            doc.fillColor('#166534').fontSize(16).font('Helvetica-Bold').text('SUDDHANTA DAIRY — SALES REPORT (COUNTER + ONLINE)');
-            doc.fillColor('#1F2937').fontSize(9).font('Helvetica').text(`Period: ${start.toLocaleDateString('en-IN')} to ${end.toLocaleDateString('en-IN')}`);
-            doc.moveDown(1);
-            for (const row of rowsToExport) {
-                doc.text(`${new Date(row.createdAt).toLocaleDateString('en-IN')} | [${row.channel}] ${row.ref} | ${row.shopName} | ${row.customerName} | ${row.method} | Rs.${row.total.toFixed(2)}`);
-            }
-            doc.end();
-            return;
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', 'attachment; filename=suddhanta-sales-report.pdf');
+            return res.send(pdfBuffer);
         }
         const workbook = new exceljs_1.default.Workbook();
         const sheet = workbook.addWorksheet('Sales Report');
@@ -530,38 +609,50 @@ async function getProductProfitabilityReport(req, res, next) {
         const { start, end } = getDateRange(req.query);
         const shopId = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF
             ? new mongoose_1.default.Types.ObjectId(req.scope.shopId)
-            : req.query.shopId
+            : req.user.role === constants_1.ROLES.SUPER_ADMIN && req.query.shopId
                 ? new mongoose_1.default.Types.ObjectId(String(req.query.shopId))
                 : null;
+        const plantId = req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF
+            ? new mongoose_1.default.Types.ObjectId(req.scope.plantId)
+            : req.user.role === constants_1.ROLES.SUPER_ADMIN && req.query.plantId
+                ? new mongoose_1.default.Types.ObjectId(String(req.query.plantId))
+                : null;
+        let plantLinkedShopIds = null;
+        if (plantId && !shopId) {
+            const linkedShops = await models_1.Shop.find({ organizationId: orgId, linkedPlantId: plantId, isDeleted: false }).select('_id').lean();
+            plantLinkedShopIds = linkedShops.map((s) => s._id);
+        }
+        const salesShopScope = shopId ? { shopId } : plantLinkedShopIds ? { shopId: { $in: plantLinkedShopIds } } : {};
+        const orderShopScope = shopId ? { 'order.assignedShopId': shopId } : plantLinkedShopIds ? { 'order.assignedShopId': { $in: plantLinkedShopIds } } : {};
         const [catalogProducts, prodAgg, counterAgg, onlineAgg] = await Promise.all([
             models_1.Product.find({ organizationId: orgId, isDeleted: false })
-                .select('name sku unit purchasePrice defaultSellingPrice')
+                .select('name sku unit purchasePrice defaultSellingPrice shopPrices')
                 .lean(),
-            shopId
-                ? Promise.resolve([])
-                : models_1.Production.aggregate([
-                    {
-                        $match: {
-                            organizationId: orgId,
-                            status: 'COMPLETED',
-                            productionDate: { $gte: start, $lte: end },
-                        },
-                    },
-                    {
-                        $group: {
-                            _id: '$productId',
-                            milkUsedLitres: { $sum: '$inputMilkLitres' },
-                            producedQty: { $sum: '$outputQuantity' },
-                            wastageQty: { $sum: '$wastageQuantity' },
-                            productionCost: { $sum: '$productionCost' },
-                        },
-                    },
-                ]),
-            models_1.SaleItem.aggregate([
+            models_1.Production.aggregate([
                 {
                     $match: {
                         organizationId: orgId,
                         ...(shopId ? { shopId } : {}),
+                        ...(plantId ? { plantId, shopId: null } : {}),
+                        status: 'COMPLETED',
+                        productionDate: { $gte: start, $lte: end },
+                    },
+                },
+                {
+                    $group: {
+                        _id: '$productId',
+                        milkUsedLitres: { $sum: '$inputMilkLitres' },
+                        producedQty: { $sum: '$outputQuantity' },
+                        wastageQty: { $sum: '$wastageQuantity' },
+                        productionCost: { $sum: '$productionCost' },
+                    },
+                },
+            ]),
+            models_1.SaleItem.aggregate([
+                {
+                    $match: {
+                        organizationId: orgId,
+                        ...salesShopScope,
                         createdAt: { $gte: start, $lte: end },
                     },
                 },
@@ -606,7 +697,7 @@ async function getProductProfitabilityReport(req, res, next) {
                             { 'order.paymentStatus': { $in: [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED] } },
                             { 'order.orderStatus': { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
                         ],
-                        ...(shopId ? { 'order.assignedShopId': shopId } : {}),
+                        ...orderShopScope,
                     },
                 },
                 {
@@ -645,20 +736,34 @@ async function getProductProfitabilityReport(req, res, next) {
             const totalCostOfSold = Number((totalSoldQty * unitCost).toFixed(2));
             const grossProfit = Number((totalRevenue - totalCostOfSold).toFixed(2));
             const marginPercent = totalRevenue > 0 ? Number(((grossProfit / totalRevenue) * 100).toFixed(1)) : 0;
-            const revenuePerLitreMilk = milkUsedLitres > 0 ? Number((totalRevenue / milkUsedLitres).toFixed(2)) : null;
-            const profitPerLitreMilk = milkUsedLitres > 0 ? Number((grossProfit / milkUsedLitres).toFixed(2)) : null;
+            const sellingPrice = shopId
+                ? (0, models_1.resolveProductPriceForShop)(p, String(shopId))
+                : p.defaultSellingPrice;
+            const yieldMilkPerUnit = milkUsedLitres > 0 && producedQty > 0 ? Number((milkUsedLitres / producedQty).toFixed(2)) : null;
+            const expectedProfitPerUnit = Number((sellingPrice - unitCost).toFixed(2));
+            const expectedMarginPercent = sellingPrice > 0 ? Number((((sellingPrice - unitCost) / sellingPrice) * 100).toFixed(1)) : 0;
+            const profitPerUnitSold = totalSoldQty > 0 ? Number((grossProfit / totalSoldQty).toFixed(2)) : null;
+            const soldMilkEquiv = milkUsedLitres > 0 && producedQty > 0 && totalSoldQty > 0
+                ? (milkUsedLitres / producedQty) * totalSoldQty
+                : milkUsedLitres;
+            const revenuePerLitreMilk = soldMilkEquiv > 0 ? Number((totalRevenue / soldMilkEquiv).toFixed(2)) : null;
+            const profitPerLitreMilk = soldMilkEquiv > 0 ? Number((grossProfit / soldMilkEquiv).toFixed(2)) : null;
             return {
                 productId: pid,
                 name: p.name,
                 sku: p.sku,
                 unit: p.unit,
-                sellingPrice: p.defaultSellingPrice,
+                sellingPrice,
                 unitCost,
                 costSource,
                 milkUsedLitres,
                 producedQty,
                 wastageQty,
+                yieldMilkPerUnit,
                 totalProductionCost,
+                expectedProfitPerUnit,
+                expectedMarginPercent,
+                profitPerUnitSold,
                 counterQty,
                 onlineQty,
                 totalSoldQty,

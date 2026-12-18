@@ -42,7 +42,7 @@ const paymentSchema = new mongoose_1.Schema({
     shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
     referenceType: {
         type: String,
-        enum: ['SALE', 'ORDER', 'CUSTOMER_LEDGER', 'PURCHASE', 'MILK_PROCUREMENT'],
+        enum: ['SALE', 'ORDER', 'CUSTOMER_LEDGER', 'PURCHASE', 'MILK_PROCUREMENT', 'FARMER_SETTLEMENT'],
         required: true,
     },
     referenceId: { type: mongoose_1.Schema.Types.ObjectId, required: true },

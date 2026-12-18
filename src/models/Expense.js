@@ -49,8 +49,10 @@ const expenseSchema = new mongoose_1.Schema({
     galaType: { type: String, enum: Object.values(constants_1.GALA_TYPES), required: true },
     expenseDate: { type: Date, default: Date.now },
     receiptUrl: { type: String, default: '' },
+    idempotencyKey: { type: String, default: undefined },
     status: { type: String, enum: ['RECORDED', 'REVERSED'], default: 'RECORDED' },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'expenses' });
 expenseSchema.index({ organizationId: 1, plantId: 1, shopId: 1, expenseDate: -1 });
+expenseSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
 exports.Expense = mongoose_1.default.model('Expense', expenseSchema);

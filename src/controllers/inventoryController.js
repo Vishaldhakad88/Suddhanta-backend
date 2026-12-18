@@ -20,7 +20,7 @@ exports.adjustStockSchema = zod_1.z.object({
     plantId: zod_1.z.string().nullable().optional(),
     shopId: zod_1.z.string().nullable().optional(),
     productId: zod_1.z.string().min(1),
-    batchNumber: zod_1.z.string().optional().default('GENERAL'),
+    batchNumber: zod_1.z.string().optional(),
     expiryDate: zod_1.z.string().nullable().optional(),
     adjustmentType: zod_1.z.enum(['IN', 'ADJUSTMENT_ADD', 'ADJUSTMENT_SUB', 'DAMAGE', 'EXPIRED']),
     quantity: zod_1.z.coerce.number().positive(),
@@ -139,15 +139,34 @@ async function getInventoryAlerts(req, res, next) {
             filter.shopId = req.scope.shopId;
         }
         const items = await models_1.Inventory.find(filter)
-            .populate('productId', 'name sku unit minStock')
+            .populate('productId', 'name sku unit minStock isActive isDeleted')
             .populate('plantId', 'name code')
             .populate('shopId', 'name code')
             .lean();
-        const expiringSoon = items.filter((i) => i.quantityOnHand > 0 && i.expiryDate && new Date(i.expiryDate) <= expiryCutoff);
-        const lowStock = items.filter((i) => {
-            const prod = i.productId;
-            const threshold = prod?.minStock ?? settings?.lowStockThresholdDefault ?? 10;
-            return i.quantityOnHand - i.quantityReserved <= threshold;
+        const activeItems = items.filter((i) => i.productId && !i.productId.isDeleted && i.productId.isActive !== false);
+        const expiringSoon = activeItems.filter((i) => i.quantityOnHand > 0 && i.expiryDate && new Date(i.expiryDate) <= expiryCutoff);
+        const groupedByLocProd = new Map();
+        for (const i of activeItems) {
+            const locKey = `${i.locationType}:${i.plantId?._id || i.shopId?._id || 'ORG'}:${i.productId._id}`;
+            const prev = groupedByLocProd.get(locKey);
+            const avail = Math.max(0, (i.quantityOnHand || 0) - (i.quantityReserved || 0));
+            if (prev) {
+                prev.quantityOnHand += i.quantityOnHand || 0;
+                prev.quantityReserved += i.quantityReserved || 0;
+                prev.available += avail;
+            }
+            else {
+                groupedByLocProd.set(locKey, {
+                    ...i,
+                    quantityOnHand: i.quantityOnHand || 0,
+                    quantityReserved: i.quantityReserved || 0,
+                    available: avail,
+                });
+            }
+        }
+        const lowStock = Array.from(groupedByLocProd.values()).filter((row) => {
+            const threshold = row.productId?.minStock ?? settings?.lowStockThresholdDefault ?? 10;
+            return row.available <= threshold;
         });
         return (0, apiResponse_1.sendSuccess)(res, { expiringSoon, lowStock });
     }
@@ -182,6 +201,16 @@ async function adjustStock(req, res, next) {
             }
             if (!plantId && !shopId)
                 return next(new apiResponse_1.AppError('plantId or shopId required', 400, 'LOCATION_REQUIRED'));
+            if (locationType === 'SHOP') {
+                const shopExists = await models_1.Shop.findOne({ _id: shopId, organizationId: req.scope.organizationId, isDeleted: false }).lean();
+                if (!shopExists)
+                    return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
+            }
+            else {
+                const plantExists = await models_1.Plant.findOne({ _id: plantId, organizationId: req.scope.organizationId, isDeleted: false }).lean();
+                if (!plantExists)
+                    return next(new apiResponse_1.AppError('Plant not found', 404, 'PLANT_NOT_FOUND'));
+            }
         }
         const product = await models_1.Product.findOne({
             _id: data.productId,
@@ -198,7 +227,7 @@ async function adjustStock(req, res, next) {
                     plantId,
                     shopId,
                     productId: data.productId,
-                    batchNumber: data.batchNumber,
+                    batchNumber: data.batchNumber || 'GENERAL',
                     expiryDate: data.expiryDate ? new Date(data.expiryDate) : null,
                     quantity: data.quantity,
                     costPrice: data.costPrice ?? product.purchasePrice,

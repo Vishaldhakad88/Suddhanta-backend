@@ -50,9 +50,14 @@ async function createCounterSale(input) {
             customerDoc = await models_1.Customer.findOne({
                 _id: input.customerId,
                 organizationId: input.organizationId,
+                $or: [
+                    { createdByShopId: input.shopId },
+                    { 'shopAccounts.shopId': input.shopId },
+                    { createdByShopId: null },
+                ],
             }).session(session || null);
             if (!customerDoc) {
-                throw new apiResponse_1.AppError('Selected customer not found', 404, 'CUSTOMER_NOT_FOUND');
+                throw new apiResponse_1.AppError('Selected customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND');
             }
             customerName = customerDoc.name;
             customerPhone = customerDoc.phone;
@@ -146,12 +151,20 @@ async function createCounterSale(input) {
             cashPaid = Number((input.cashPaidAmount || 0).toFixed(2));
             onlinePaid = Number((input.onlinePaidAmount || 0).toFixed(2));
             const totalPaid = Number((cashPaid + onlinePaid).toFixed(2));
-            if (totalPaid > totalAmount + 0.01) {
+            if (totalPaid > totalAmount) {
                 throw new apiResponse_1.AppError('Paid amount cannot exceed invoice total', 400, 'INVALID_SPLIT_AMOUNT');
             }
             creditAmount = Math.max(0, Number((totalAmount - totalPaid).toFixed(2)));
             if (creditAmount > 0 && !customerDoc) {
                 throw new apiResponse_1.AppError('Unpaid balance requires a customer account for Udhar', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
+            }
+        }
+        if (creditAmount > 0 && customerDoc) {
+            const shopAcc = customerDoc.shopAccounts?.find((a) => String(a.shopId) === String(input.shopId));
+            const nextOutstanding = Number(((shopAcc?.currentOutstanding || 0) + creditAmount).toFixed(2));
+            const creditLimit = shopAcc?.creditLimit ?? 5000;
+            if (creditLimit > 0 && nextOutstanding > creditLimit + 0.01) {
+                throw new apiResponse_1.AppError(`Credit limit (₹${creditLimit}) exceeded. Current + New Udhar = ₹${nextOutstanding}`, 400, 'CREDIT_LIMIT_EXCEEDED');
             }
         }
         const paidAmount = Number((cashPaid + onlinePaid).toFixed(2));
@@ -226,7 +239,7 @@ async function createCounterSale(input) {
                     shopId: input.shopId,
                     referenceType: 'SALE',
                     referenceId: sale._id,
-                    idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:CASH` : undefined,
+                    idempotencyKey: input.idempotencyKey ? `${input.shopId}:${input.idempotencyKey}:CASH` : undefined,
                     customerId: customerDoc ? customerDoc._id : null,
                     paymentMethod: 'CASH',
                     direction: 'IN',
@@ -243,7 +256,7 @@ async function createCounterSale(input) {
                 locationType: 'SHOP',
                 shopId: input.shopId,
                 accountType: constants_1.GALA_TYPES.CASH_GALA,
-                idempotencyKey: input.idempotencyKey ? `GALA:${input.idempotencyKey}:CASH` : undefined,
+                idempotencyKey: input.idempotencyKey ? `GALA:${input.shopId}:${input.idempotencyKey}:CASH` : undefined,
                 transactionType: 'SALE_IN',
                 direction: 'IN',
                 amount: cashPaid,
@@ -262,7 +275,7 @@ async function createCounterSale(input) {
                     shopId: input.shopId,
                     referenceType: 'SALE',
                     referenceId: sale._id,
-                    idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:UPI` : undefined,
+                    idempotencyKey: input.idempotencyKey ? `${input.shopId}:${input.idempotencyKey}:UPI` : undefined,
                     customerId: customerDoc ? customerDoc._id : null,
                     paymentMethod: 'UPI',
                     direction: 'IN',
@@ -279,7 +292,7 @@ async function createCounterSale(input) {
                 locationType: 'SHOP',
                 shopId: input.shopId,
                 accountType: constants_1.GALA_TYPES.ONLINE_GALA,
-                idempotencyKey: input.idempotencyKey ? `GALA:${input.idempotencyKey}:UPI` : undefined,
+                idempotencyKey: input.idempotencyKey ? `GALA:${input.shopId}:${input.idempotencyKey}:UPI` : undefined,
                 transactionType: 'SALE_IN',
                 direction: 'IN',
                 amount: onlinePaid,
@@ -320,16 +333,29 @@ async function createCounterSale(input) {
 }
 async function cancelOrReturnSale(params) {
     return (0, transaction_1.runInTransaction)(async (session) => {
-        const sale = await models_1.Sale.findOne({
+        const sale = await models_1.Sale.findOneAndUpdate({
             _id: params.saleId,
             organizationId: params.organizationId,
             shopId: params.shopId,
-        }).session(session || null);
+            status: 'COMPLETED',
+        }, {
+            $set: {
+                status: params.mode,
+                cancelledReason: params.reason,
+                cancelledBy: new mongoose_1.default.Types.ObjectId(params.userId),
+                cancelledAt: new Date(),
+            },
+        }, { new: true, session: session || undefined });
         if (!sale) {
-            throw new apiResponse_1.AppError('Sale not found', 404, 'SALE_NOT_FOUND');
-        }
-        if (sale.status !== 'COMPLETED') {
-            throw new apiResponse_1.AppError(`Sale is already ${sale.status}`, 400, 'ALREADY_REVERSED');
+            const existingSale = await models_1.Sale.findOne({
+                _id: params.saleId,
+                organizationId: params.organizationId,
+                shopId: params.shopId,
+            }).session(session || null);
+            if (!existingSale) {
+                throw new apiResponse_1.AppError('Sale not found', 404, 'SALE_NOT_FOUND');
+            }
+            throw new apiResponse_1.AppError(`Sale is already ${existingSale.status}`, 400, 'ALREADY_REVERSED');
         }
         const saleItems = await models_1.SaleItem.find({ saleId: sale._id }).session(session || null);
         // Restore stock
@@ -398,11 +424,6 @@ async function cancelOrReturnSale(params) {
                 createdBy: params.userId,
             }, session);
         }
-        sale.status = params.mode;
-        sale.cancelledReason = params.reason;
-        sale.cancelledBy = new mongoose_1.default.Types.ObjectId(params.userId);
-        sale.cancelledAt = new Date();
-        await sale.save(session ? { session } : undefined);
         await models_1.Invoice.updateOne({ saleId: sale._id }, { $set: { status: 'CANCELLED' } }, session ? { session } : undefined);
         await models_1.Payment.updateMany({ organizationId: params.organizationId, referenceType: 'SALE', referenceId: sale._id, status: 'COMPLETED' }, { $set: { status: 'REFUNDED' } }, session ? { session } : undefined);
         await (0, auditService_1.recordAuditLog)({

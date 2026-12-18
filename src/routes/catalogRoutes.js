@@ -22,9 +22,12 @@ router.get('/settings', async (_req, res, next) => {
 });
 router.get('/plants', async (_req, res, next) => {
     try {
-        const plants = await models_1.Plant.find({ isActive: true, isDeleted: false })
-            .select('name code address city state pincode phone capacityLitresPerDay managerName')
-            .lean();
+        const org = await models_1.Organization.findOne({ isActive: true }).sort({ createdAt: 1 }).lean();
+        const plants = org
+            ? await models_1.Plant.find({ organizationId: org._id, isActive: true, isDeleted: false })
+                .select('name code address city state pincode phone capacityLitresPerDay managerName')
+                .lean()
+            : [];
         return (0, apiResponse_1.sendSuccess)(res, plants);
     }
     catch (err) {
@@ -33,9 +36,12 @@ router.get('/plants', async (_req, res, next) => {
 });
 router.get('/shops', async (_req, res, next) => {
     try {
-        const shops = await models_1.Shop.find({ isActive: true, isDeleted: false })
-            .select('name code address city state pincode phone')
-            .lean();
+        const org = await models_1.Organization.findOne({ isActive: true }).sort({ createdAt: 1 }).lean();
+        const shops = org
+            ? await models_1.Shop.find({ organizationId: org._id, isActive: true, isDeleted: false })
+                .select('name code address city state pincode phone')
+                .lean()
+            : [];
         return (0, apiResponse_1.sendSuccess)(res, shops);
     }
     catch (err) {

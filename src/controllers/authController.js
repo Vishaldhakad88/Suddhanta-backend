@@ -3,12 +3,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.changePasswordSchema = exports.resetPasswordSchema = exports.forgotPasswordSchema = exports.loginSchema = exports.registerSchema = void 0;
+exports.changePasswordSchema = exports.resetPasswordSchema = exports.forgotPasswordSchema = exports.loginSchema = exports.registerSchema = exports.switchLocationSchema = void 0;
 exports.registerCustomer = registerCustomer;
 exports.login = login;
 exports.refresh = refresh;
 exports.logout = logout;
 exports.getMe = getMe;
+exports.switchLocation = switchLocation;
+exports.exitLocation = exitLocation;
 exports.forgotPassword = forgotPassword;
 exports.resetPassword = resetPassword;
 exports.changePassword = changePassword;
@@ -43,6 +45,10 @@ exports.changePasswordSchema = zod_1.z.object({
     currentPassword: zod_1.z.string().min(1),
     newPassword: zod_1.z.string().min(6).max(100),
 });
+exports.switchLocationSchema = zod_1.z.object({
+    locationType: zod_1.z.enum(['PLANT', 'SHOP']),
+    targetId: zod_1.z.string().min(1),
+});
 function setRefreshCookie(res, refreshToken) {
     res.cookie('sd_refresh_token', refreshToken, {
         httpOnly: true,
@@ -51,20 +57,26 @@ function setRefreshCookie(res, refreshToken) {
         maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 }
-async function issueSessionTokens(userId) {
+async function issueSessionTokens(userId, actingScope) {
     const user = await models_1.User.findById(userId).select('+refreshTokens');
     if (!user)
         throw new apiResponse_1.AppError('User not found', 404, 'USER_NOT_FOUND');
     const jti = (0, uuid_1.v4)();
+    const hasActing = Boolean(actingScope && user.role === constants_1.ROLES.SUPER_ADMIN);
     const accessToken = (0, jwt_1.signAccessToken)({
         sub: String(user._id),
         organizationId: String(user.organizationId),
-        role: user.role,
-        plantId: user.plantId ? String(user.plantId) : null,
-        shopId: user.shopId ? String(user.shopId) : null,
+        role: hasActing ? actingScope.actingRole : user.role,
+        plantId: hasActing ? actingScope.plantId : user.plantId ? String(user.plantId) : null,
+        shopId: hasActing ? actingScope.shopId : user.shopId ? String(user.shopId) : null,
         customerId: user.customerId ? String(user.customerId) : null,
+        ...(hasActing ? { actingRole: actingScope.actingRole } : {}),
     });
-    const refreshToken = (0, jwt_1.signRefreshToken)({ sub: String(user._id), jti });
+    const refreshToken = (0, jwt_1.signRefreshToken)({
+        sub: String(user._id),
+        jti,
+        ...(hasActing ? { actingScope } : {}),
+    });
     const now = new Date();
     user.refreshTokens = [
         ...user.refreshTokens.filter((rt) => rt.expiresAt > now).slice(-4),
@@ -219,18 +231,37 @@ async function refresh(req, res, next) {
                 return next(new apiResponse_1.AppError('Assigned plant is deactivated', 401, 'PLANT_INACTIVE'));
             }
         }
+        if (decoded.actingScope && user.role === constants_1.ROLES.SUPER_ADMIN) {
+            if (decoded.actingScope.shopId) {
+                const shop = await models_1.Shop.findOne({ _id: decoded.actingScope.shopId, organizationId: user.organizationId }).select('isActive isDeleted').lean();
+                if (!shop || shop.isDeleted || !shop.isActive) {
+                    return next(new apiResponse_1.AppError('Switched shop is deactivated', 401, 'SHOP_INACTIVE'));
+                }
+            }
+            if (decoded.actingScope.plantId) {
+                const plant = await models_1.Plant.findOne({ _id: decoded.actingScope.plantId, organizationId: user.organizationId }).select('isActive isDeleted').lean();
+                if (!plant || plant.isDeleted || !plant.isActive) {
+                    return next(new apiResponse_1.AppError('Switched plant is deactivated', 401, 'PLANT_INACTIVE'));
+                }
+            }
+        }
         const tokenHash = (0, jwt_1.hashToken)(incomingToken);
-        const matched = user.refreshTokens.find((rt) => rt.tokenHash === tokenHash && rt.jti === decoded.jti && rt.expiresAt > new Date());
-        if (!matched) {
+        const consumed = await models_1.User.findOneAndUpdate({
+            _id: user._id,
+            refreshTokens: {
+                $elemMatch: {
+                    tokenHash,
+                    jti: decoded.jti,
+                    expiresAt: { $gt: new Date() },
+                },
+            },
+        }, { $pull: { refreshTokens: { tokenHash } } }, { new: true });
+        if (!consumed) {
             // Potential token reuse attack: revoke all active sessions for this user
-            user.refreshTokens = [];
-            await user.save();
+            await models_1.User.updateOne({ _id: user._id }, { $set: { refreshTokens: [] } });
             return next(new apiResponse_1.AppError('Refresh token reuse or expiration detected. Please login again.', 401, 'REFRESH_REVOKED'));
         }
-        // Rotate token
-        user.refreshTokens = user.refreshTokens.filter((rt) => rt.tokenHash !== tokenHash);
-        await user.save();
-        const { accessToken, refreshToken } = await issueSessionTokens(String(user._id));
+        const { accessToken, refreshToken } = await issueSessionTokens(String(user._id), decoded.actingScope || undefined);
         setRefreshCookie(res, refreshToken);
         return (0, apiResponse_1.sendSuccess)(res, { accessToken, refreshToken }, 'Token refreshed');
     }
@@ -275,9 +306,133 @@ async function getMe(req, res, next) {
         next(err);
     }
 }
+async function switchLocation(req, res, next) {
+    try {
+        if (!req.user)
+            return next(new apiResponse_1.AppError('Unauthorized', 401, 'UNAUTHORIZED'));
+        const dbUser = await models_1.User.findById(req.user.id).lean();
+        if (!dbUser || dbUser.isDeleted || !dbUser.isActive || dbUser.role !== constants_1.ROLES.SUPER_ADMIN) {
+            return next(new apiResponse_1.AppError('Only active Super Admin can directly login into a Plant or Shop panel', 403, 'FORBIDDEN'));
+        }
+        const { locationType, targetId } = req.body;
+        let plant = null;
+        let shop = null;
+        let actingRole = constants_1.ROLES.SHOP_ADMIN;
+        if (locationType === 'PLANT') {
+            plant = await models_1.Plant.findOne({ _id: targetId, organizationId: dbUser.organizationId, isDeleted: false })
+                .select('name code city address phone isActive')
+                .lean();
+            if (!plant)
+                return next(new apiResponse_1.AppError('Plant not found', 404, 'PLANT_NOT_FOUND'));
+            if (!plant.isActive)
+                return next(new apiResponse_1.AppError('Please activate this Plant before logging into its panel', 400, 'PLANT_INACTIVE'));
+            actingRole = constants_1.ROLES.PLANT_ADMIN;
+        }
+        else {
+            shop = await models_1.Shop.findOne({ _id: targetId, organizationId: dbUser.organizationId, isDeleted: false })
+                .select('name code city address phone upiId isActive')
+                .lean();
+            if (!shop)
+                return next(new apiResponse_1.AppError('Shop not found', 404, 'SHOP_NOT_FOUND'));
+            if (!shop.isActive)
+                return next(new apiResponse_1.AppError('Please activate this Shop before logging into its panel', 400, 'SHOP_INACTIVE'));
+            actingRole = constants_1.ROLES.SHOP_ADMIN;
+        }
+        const actingScope = {
+            actingRole,
+            plantId: plant ? String(plant._id) : null,
+            shopId: shop ? String(shop._id) : null,
+        };
+        const incomingRefresh = req.cookies?.sd_refresh_token || req.body?.refreshToken;
+        if (incomingRefresh) {
+            await models_1.User.updateOne({ _id: dbUser._id }, { $pull: { refreshTokens: { tokenHash: (0, jwt_1.hashToken)(incomingRefresh) } } });
+        }
+        const { accessToken, refreshToken } = await issueSessionTokens(String(dbUser._id), actingScope);
+        setRefreshCookie(res, refreshToken);
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: String(dbUser.organizationId),
+            actorUserId: String(dbUser._id),
+            actorRole: constants_1.ROLES.SUPER_ADMIN,
+            plantId: actingScope.plantId,
+            shopId: actingScope.shopId,
+            action: locationType === 'PLANT' ? 'ADMIN_DIRECT_LOGIN_PLANT' : 'ADMIN_DIRECT_LOGIN_SHOP',
+            entityType: locationType === 'PLANT' ? 'Plant' : 'Shop',
+            entityId: targetId,
+            afterData: { name: plant?.name || shop?.name, code: plant?.code || shop?.code },
+        });
+        return (0, apiResponse_1.sendSuccess)(res, {
+            accessToken,
+            refreshToken,
+            user: {
+                id: dbUser._id,
+                organizationId: dbUser.organizationId,
+                name: dbUser.name,
+                email: dbUser.email,
+                phone: dbUser.phone,
+                role: actingRole,
+                plantId: actingScope.plantId,
+                shopId: actingScope.shopId,
+                customerId: null,
+                plant,
+                shop,
+                isImpersonating: true,
+                originalRole: constants_1.ROLES.SUPER_ADMIN,
+            },
+        }, `Switched into ${plant?.name || shop?.name} panel`);
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function exitLocation(req, res, next) {
+    try {
+        if (!req.user)
+            return next(new apiResponse_1.AppError('Unauthorized', 401, 'UNAUTHORIZED'));
+        const dbUser = await models_1.User.findById(req.user.id).lean();
+        if (!dbUser || dbUser.isDeleted || !dbUser.isActive || dbUser.role !== constants_1.ROLES.SUPER_ADMIN) {
+            return next(new apiResponse_1.AppError('Forbidden', 403, 'FORBIDDEN'));
+        }
+        const incomingRefresh = req.cookies?.sd_refresh_token || req.body?.refreshToken;
+        if (incomingRefresh) {
+            await models_1.User.updateOne({ _id: dbUser._id }, { $pull: { refreshTokens: { tokenHash: (0, jwt_1.hashToken)(incomingRefresh) } } });
+        }
+        const { accessToken, refreshToken } = await issueSessionTokens(String(dbUser._id));
+        setRefreshCookie(res, refreshToken);
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: String(dbUser.organizationId),
+            actorUserId: String(dbUser._id),
+            actorRole: constants_1.ROLES.SUPER_ADMIN,
+            action: 'ADMIN_EXIT_LOCATION_PANEL',
+            entityType: 'User',
+            entityId: String(dbUser._id),
+        });
+        return (0, apiResponse_1.sendSuccess)(res, {
+            accessToken,
+            refreshToken,
+            user: {
+                id: dbUser._id,
+                organizationId: dbUser.organizationId,
+                name: dbUser.name,
+                email: dbUser.email,
+                phone: dbUser.phone,
+                role: dbUser.role,
+                plantId: null,
+                shopId: null,
+                customerId: null,
+                plant: null,
+                shop: null,
+                isImpersonating: false,
+                originalRole: constants_1.ROLES.SUPER_ADMIN,
+            },
+        }, 'Returned to Super Admin panel');
+    }
+    catch (err) {
+        next(err);
+    }
+}
 async function forgotPassword(req, res, next) {
     try {
-        const user = await models_1.User.findOne({ email: req.body.email.toLowerCase().trim(), isDeleted: false });
+        const user = await models_1.User.findOne({ email: req.body.email.toLowerCase().trim(), isDeleted: false, isActive: true });
         if (!user) {
             return (0, apiResponse_1.sendSuccess)(res, { emailSent: true }, 'If an account exists, reset instructions were generated');
         }
@@ -287,8 +442,7 @@ async function forgotPassword(req, res, next) {
         await user.save();
         return (0, apiResponse_1.sendSuccess)(res, {
             emailSent: true,
-            // Returned in non-production for local testing when SMTP is not configured
-            ...(process.env.NODE_ENV !== 'production' ? { devResetToken: rawToken } : {}),
+            ...(process.env.ALLOW_DEV_RESET_TOKEN === 'true' && process.env.NODE_ENV === 'development' ? { devResetToken: rawToken } : {}),
         }, 'If an account exists, reset instructions were generated');
     }
     catch (err) {
@@ -302,6 +456,7 @@ async function resetPassword(req, res, next) {
             resetPasswordTokenHash: tokenHash,
             resetPasswordExpiresAt: { $gt: new Date() },
             isDeleted: false,
+            isActive: true,
         }).select('+resetPasswordTokenHash +resetPasswordExpiresAt +passwordHash +refreshTokens');
         if (!user) {
             return next(new apiResponse_1.AppError('Invalid or expired password reset token', 400, 'INVALID_RESET_TOKEN'));

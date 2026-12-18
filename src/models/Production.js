@@ -44,21 +44,28 @@ const inputMaterialSchema = new mongoose_1.Schema({
 }, { _id: false });
 const productionSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
-    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', required: true },
+    locationType: { type: String, enum: ['PLANT', 'SHOP'], default: 'PLANT' },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
     batchNumber: { type: String, required: true, uppercase: true, trim: true },
     productId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', required: true },
+    milkProductId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', default: null },
     productionDate: { type: Date, default: Date.now },
     expiryDate: { type: Date, required: true },
     inputMilkLitres: { type: Number, default: 0, min: 0 },
+    milkCostPerLitre: { type: Number, default: 0, min: 0 },
+    milkCost: { type: Number, default: 0, min: 0 },
+    otherCost: { type: Number, default: 0, min: 0 },
     inputMaterials: { type: [inputMaterialSchema], default: [] },
     outputQuantity: { type: Number, required: true, min: 0.01 },
     wastageQuantity: { type: Number, default: 0, min: 0 },
     productionCost: { type: Number, default: 0, min: 0 },
     costPerUnit: { type: Number, default: 0, min: 0 },
+    expectedSellingPrice: { type: Number, default: 0, min: 0 },
     status: { type: String, enum: ['PLANNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'], default: 'COMPLETED' },
     notes: { type: String, default: '' },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'production' });
-productionSchema.index({ organizationId: 1, plantId: 1, batchNumber: 1 }, { unique: true });
-productionSchema.index({ plantId: 1, productionDate: -1 });
+productionSchema.index({ organizationId: 1, locationType: 1, plantId: 1, shopId: 1, batchNumber: 1 }, { unique: true });
+productionSchema.index({ plantId: 1, shopId: 1, productionDate: -1 });
 exports.Production = mongoose_1.default.model('Production', productionSchema);

@@ -47,6 +47,12 @@ const plantSchema = new mongoose_1.Schema({
     email: { type: String, default: '', lowercase: true, trim: true },
     capacityLitresPerDay: { type: Number, default: 5000, min: 0 },
     managerName: { type: String, default: '', trim: true },
+    milkFatRates: {
+        cowRatePerFat: { type: Number, default: 7.5, min: 0 },
+        buffaloRatePerFat: { type: Number, default: 8.5, min: 0 },
+        mixedRatePerFat: { type: Number, default: 8.0, min: 0 },
+    },
+    looseMilkProductId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', default: null },
     isActive: { type: Boolean, default: true },
     isDeleted: { type: Boolean, default: false },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },

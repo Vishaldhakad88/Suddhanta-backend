@@ -39,6 +39,7 @@ const supplierSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
     plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
     shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    farmerCode: { type: String, default: '', uppercase: true, trim: true },
     name: { type: String, required: true, trim: true },
     phone: { type: String, required: true, trim: true },
     email: { type: String, default: '', lowercase: true, trim: true },
@@ -49,10 +50,14 @@ const supplierSchema = new mongoose_1.Schema({
         default: 'GENERAL',
     },
     defaultMilkRate: { type: Number, default: 45, min: 0 },
+    openingBalance: { type: Number, default: 0, min: 0 },
+    currentPayable: { type: Number, default: 0 },
     bankDetails: { type: String, default: '' },
     gstNumber: { type: String, default: '' },
     isActive: { type: Boolean, default: true },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'suppliers' });
 supplierSchema.index({ organizationId: 1, plantId: 1, supplierType: 1 });
+supplierSchema.index({ organizationId: 1, shopId: 1, supplierType: 1 });
+supplierSchema.index({ organizationId: 1, farmerCode: 1 });
 exports.Supplier = mongoose_1.default.model('Supplier', supplierSchema);

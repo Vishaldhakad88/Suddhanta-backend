@@ -308,7 +308,9 @@ async function listShopOrders(req, res, next) {
 }
 async function shopRespond(req, res, next) {
     try {
-        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.shopId : req.scope.shopId;
+        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body?.shopId : req.scope.shopId;
+        if (!shopId)
+            return next(new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED'));
         const order = await (0, orderService_1.shopRespondToOrder)({
             organizationId: req.scope.organizationId,
             orderId: String(req.params.id),
@@ -326,7 +328,9 @@ async function shopRespond(req, res, next) {
 }
 async function shopAssignDelivery(req, res, next) {
     try {
-        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.shopId : req.scope.shopId;
+        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body?.shopId : req.scope.shopId;
+        if (!shopId)
+            return next(new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED'));
         const result = await (0, orderService_1.assignDeliveryBoyToOrder)({
             organizationId: req.scope.organizationId,
             orderId: String(req.params.id),
@@ -343,7 +347,9 @@ async function shopAssignDelivery(req, res, next) {
 }
 async function shopConfirmCod(req, res, next) {
     try {
-        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.shopId : req.scope.shopId;
+        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body?.shopId : req.scope.shopId;
+        if (!shopId)
+            return next(new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED'));
         const result = await (0, orderService_1.confirmCodDeliveryCollection)({
             organizationId: req.scope.organizationId,
             orderId: String(req.params.id),
@@ -360,7 +366,9 @@ async function shopConfirmCod(req, res, next) {
 }
 async function shopMarkReadyForPickup(req, res, next) {
     try {
-        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.shopId : req.scope.shopId;
+        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body?.shopId : req.scope.shopId;
+        if (!shopId)
+            return next(new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED'));
         const order = await (0, orderService_1.markOrderReadyForPickup)({
             organizationId: req.scope.organizationId,
             orderId: String(req.params.id),
@@ -376,7 +384,9 @@ async function shopMarkReadyForPickup(req, res, next) {
 }
 async function shopCompletePickup(req, res, next) {
     try {
-        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body.shopId : req.scope.shopId;
+        const shopId = req.user.role === constants_1.ROLES.SUPER_ADMIN ? req.body?.shopId : req.scope.shopId;
+        if (!shopId)
+            return next(new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED'));
         const order = await (0, orderService_1.completeShopPickupWithOtp)({
             organizationId: req.scope.organizationId,
             orderId: String(req.params.id),

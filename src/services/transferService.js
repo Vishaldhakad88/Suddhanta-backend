@@ -33,6 +33,7 @@ async function createAndDispatchStockTransfer(params) {
             const product = await models_1.Product.findOne({
                 _id: item.productId,
                 organizationId: params.organizationId,
+                isDeleted: false,
             }).session(session || null);
             if (!product) {
                 throw new apiResponse_1.AppError(`Product not found: ${item.productId}`, 404, 'PRODUCT_NOT_FOUND');
@@ -114,8 +115,25 @@ async function receiveStockTransfer(params) {
         if (![constants_1.TRANSFER_STATUS.DISPATCHED, constants_1.TRANSFER_STATUS.PARTIAL_RECEIVED].includes(transfer.status)) {
             throw new apiResponse_1.AppError(`Transfer cannot be received in status ${transfer.status}`, 400, 'INVALID_TRANSFER_STATUS');
         }
+        const shopDoc = await models_1.Shop.findOne({
+            _id: params.shopId,
+            organizationId: params.organizationId,
+            isActive: true,
+            isDeleted: false,
+        }).session(session || null);
+        if (!shopDoc) {
+            throw new apiResponse_1.AppError('Shop is inactive or not found', 403, 'SHOP_INACTIVE');
+        }
+        const seenItemIds = new Set();
+        for (const it of params.items || []) {
+            const key = String(it.transferItemId);
+            if (seenItemIds.has(key)) {
+                throw new apiResponse_1.AppError('Duplicate transfer item in request', 400, 'DUPLICATE_ITEM');
+            }
+            seenItemIds.add(key);
+        }
         const dbItems = await models_1.StockTransferItem.find({ stockTransferId: transfer._id }).session(session || null);
-        let anyPendingOrDiscrepancy = false;
+        let anyRemaining = false;
         let anyQtyChanged = false;
         for (const dbItem of dbItems) {
             const inputItem = params.items.find((i) => String(i.transferItemId) === String(dbItem._id));
@@ -125,11 +143,12 @@ async function receiveStockTransfer(params) {
             const nextReceived = Number(((dbItem.receivedQuantity || 0) + addReceived).toFixed(4));
             const nextDamaged = Number(((dbItem.damagedQuantity || 0) + addDamaged).toFixed(4));
             const nextShortage = Number(((dbItem.shortageQuantity || 0) + addShortage).toFixed(4));
-            if (nextReceived + nextDamaged + nextShortage > dbItem.sentQuantity + 0.001) {
+            const totalAccounted = Number((nextReceived + nextDamaged + nextShortage).toFixed(4));
+            if (totalAccounted > dbItem.sentQuantity + 1e-6) {
                 throw new apiResponse_1.AppError('Received + damaged + shortage cannot exceed sent quantity', 400, 'INVALID_RECEIVE_QTY');
             }
-            if (nextDamaged > 0 || nextShortage > 0 || nextReceived < dbItem.sentQuantity - 0.001) {
-                anyPendingOrDiscrepancy = true;
+            if (totalAccounted < dbItem.sentQuantity - 1e-6) {
+                anyRemaining = true;
             }
             if (addReceived > 0 || addDamaged > 0 || addShortage > 0) {
                 anyQtyChanged = true;
@@ -155,11 +174,29 @@ async function receiveStockTransfer(params) {
                     createdBy: params.userId,
                 }, session);
             }
+            if (addDamaged > 0 || addShortage > 0) {
+                await models_1.StockMovement.create([
+                    {
+                        organizationId: params.organizationId,
+                        locationType: 'SHOP',
+                        shopId: params.shopId,
+                        productId: dbItem.productId,
+                        batchNumber: dbItem.batchNumber,
+                        movementType: addDamaged > 0 ? 'DAMAGE' : 'ADJUSTMENT',
+                        quantityChange: 0,
+                        balanceAfter: 0,
+                        referenceType: 'STOCK_TRANSFER',
+                        referenceId: String(transfer._id),
+                        reason: `Transfer discrepancy on Challan ${transfer.challanNumber}: damaged ${addDamaged}, shortage ${addShortage}`,
+                        createdBy: params.userId,
+                    },
+                ], session ? { session } : undefined);
+            }
         }
         if (!anyQtyChanged) {
             throw new apiResponse_1.AppError('Please enter valid received, damaged, or shortage quantities', 400, 'NO_ITEMS_RECEIVED');
         }
-        transfer.status = anyPendingOrDiscrepancy ? constants_1.TRANSFER_STATUS.PARTIAL_RECEIVED : constants_1.TRANSFER_STATUS.RECEIVED;
+        transfer.status = anyRemaining ? constants_1.TRANSFER_STATUS.PARTIAL_RECEIVED : constants_1.TRANSFER_STATUS.RECEIVED;
         transfer.receivedBy = new mongoose_1.default.Types.ObjectId(params.userId);
         transfer.receivedAt = new Date();
         transfer.approvedBy = new mongoose_1.default.Types.ObjectId(params.userId);

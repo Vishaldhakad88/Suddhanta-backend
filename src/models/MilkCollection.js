@@ -37,17 +37,21 @@ exports.MilkCollection = void 0;
 const mongoose_1 = __importStar(require("mongoose"));
 const milkCollectionSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
-    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', required: true },
+    locationType: { type: String, enum: ['PLANT', 'SHOP'], default: 'PLANT' },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
     supplierId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Supplier', required: true },
+    milkProductId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', default: null },
     collectionDate: { type: Date, default: Date.now },
     shift: { type: String, enum: ['MORNING', 'EVENING'], default: 'MORNING' },
     milkType: { type: String, enum: ['COW', 'BUFFALO', 'MIXED'], default: 'COW' },
-    quantityLitres: { type: Number, required: true, min: 0.1 },
+    quantityLitres: { type: Number, required: true, min: 0.01 },
     fatPercent: { type: Number, required: true, min: 0, max: 15 },
     snfPercent: { type: Number, required: true, min: 0, max: 15 },
     temperature: { type: Number, default: 4.5 },
     lactometerReading: { type: Number, default: 28 },
     qualityStatus: { type: String, enum: ['ACCEPTED', 'REJECTED'], default: 'ACCEPTED' },
+    ratePerFat: { type: Number, default: 0, min: 0 },
     ratePerLitre: { type: Number, required: true, min: 0 },
     totalAmount: { type: Number, required: true, min: 0 },
     paidAmount: { type: Number, default: 0, min: 0 },
@@ -57,5 +61,6 @@ const milkCollectionSchema = new mongoose_1.Schema({
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'milkCollections' });
 milkCollectionSchema.index({ organizationId: 1, plantId: 1, collectionDate: -1 });
+milkCollectionSchema.index({ organizationId: 1, shopId: 1, collectionDate: -1 });
 milkCollectionSchema.index({ supplierId: 1, collectionDate: -1 });
 exports.MilkCollection = mongoose_1.default.model('MilkCollection', milkCollectionSchema);

@@ -183,7 +183,7 @@ async function postGalaAction(req, res, next) {
                 createdBy: req.user.id,
             }, session);
             if (actionType === 'OPENING_BALANCE') {
-                await models_1.GalaAccount.updateOne({ _id: account._id }, { $set: { openingBalance: Number((account.currentBalance + amount).toFixed(2)) } }, session ? { session } : undefined);
+                await models_1.GalaAccount.updateOne({ _id: account._id }, { $inc: { openingBalance: amount } }, session ? { session } : undefined);
             }
             await (0, auditService_1.recordAuditLog)({
                 organizationId: req.scope.organizationId,
@@ -196,9 +196,9 @@ async function postGalaAction(req, res, next) {
                 entityId: String(account._id),
                 afterData: { accountType, amount, reason },
             }, session);
-            return { transaction: tx };
+            return { transaction: tx, duplicatePrevented: false };
         });
-        return (0, apiResponse_1.sendSuccess)(res, result, 'Gala entry recorded', 201);
+        return (0, apiResponse_1.sendSuccess)(res, result, 'Gala entry recorded', result.duplicatePrevented ? 200 : 201);
     }
     catch (err) {
         next(err);
@@ -264,22 +264,35 @@ async function createExpense(req, res, next) {
             shopId = req.scope.shopId;
         }
         else {
-            plantId = data.plantId || null;
-            shopId = data.shopId || null;
-            locationType = shopId ? 'SHOP' : plantId ? 'PLANT' : 'HEAD_OFFICE';
+            if (data.locationType === 'PLANT' || (!data.locationType && data.plantId && !data.shopId)) {
+                if (!data.plantId)
+                    return next(new apiResponse_1.AppError('plantId is required for PLANT expense', 400, 'PLANT_REQUIRED'));
+                locationType = 'PLANT';
+                plantId = data.plantId;
+                shopId = null;
+            }
+            else if (data.locationType === 'SHOP' || (!data.locationType && data.shopId)) {
+                if (!data.shopId)
+                    return next(new apiResponse_1.AppError('shopId is required for SHOP expense', 400, 'SHOP_REQUIRED'));
+                locationType = 'SHOP';
+                shopId = data.shopId;
+                plantId = null;
+            }
+            else {
+                locationType = 'HEAD_OFFICE';
+                plantId = null;
+                shopId = null;
+            }
         }
         const galaType = data.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
-        const expense = await (0, transaction_1.runInTransaction)(async (session) => {
+        const result = await (0, transaction_1.runInTransaction)(async (session) => {
             if (data.idempotencyKey) {
                 const existingExp = await models_1.Expense.findOne({
                     organizationId: req.scope.organizationId,
-                    ...(shopId ? { shopId } : plantId ? { plantId } : {}),
-                    title: data.title,
-                    amount: data.amount,
-                    description: `[KEY:${data.idempotencyKey}]${data.description ? ' ' + data.description : ''}`,
+                    idempotencyKey: data.idempotencyKey,
                 }).session(session || null);
                 if (existingExp)
-                    return existingExp;
+                    return { expense: existingExp, duplicatePrevented: true };
             }
             const [created] = await models_1.Expense.create([
                 {
@@ -289,14 +302,13 @@ async function createExpense(req, res, next) {
                     shopId,
                     category: data.category,
                     title: data.title,
-                    description: data.idempotencyKey
-                        ? `[KEY:${data.idempotencyKey}]${data.description ? ' ' + data.description : ''}`
-                        : data.description || '',
+                    description: data.description || '',
                     amount: data.amount,
                     paymentMethod: data.paymentMethod,
                     galaType,
                     expenseDate: data.expenseDate ? new Date(data.expenseDate) : new Date(),
                     receiptUrl: data.receiptUrl || '',
+                    idempotencyKey: data.idempotencyKey || undefined,
                     createdBy: req.user.id,
                 },
             ], session ? { session } : undefined);
@@ -317,9 +329,9 @@ async function createExpense(req, res, next) {
                     createdBy: req.user.id,
                 }, session);
             }
-            return created;
+            return { expense: created, duplicatePrevented: false };
         });
-        return (0, apiResponse_1.sendSuccess)(res, expense, 'Expense recorded and Gala updated', 201);
+        return (0, apiResponse_1.sendSuccess)(res, result.expense, 'Expense recorded and Gala updated', result.duplicatePrevented ? 200 : 201);
     }
     catch (err) {
         next(err);
@@ -331,10 +343,14 @@ async function reverseExpense(req, res, next) {
             _id: req.params.id,
             organizationId: req.scope.organizationId,
         };
-        if (req.scope.plantId)
+        if (req.scope.plantId) {
+            filter.locationType = 'PLANT';
             filter.plantId = req.scope.plantId;
-        if (req.scope.shopId)
+        }
+        if (req.scope.shopId) {
+            filter.locationType = 'SHOP';
             filter.shopId = req.scope.shopId;
+        }
         const reversed = await (0, transaction_1.runInTransaction)(async (session) => {
             const expense = await models_1.Expense.findOne(filter).session(session || null);
             if (!expense)

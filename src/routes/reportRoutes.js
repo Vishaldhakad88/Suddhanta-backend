@@ -9,6 +9,6 @@ router.use(auth_1.authenticate, auth_1.enforceLocationScope);
 router.get('/admin-dashboard', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN), reportController_1.getSuperAdminDashboard);
 router.get('/shop-dashboard', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getShopDashboard);
 router.get('/summary', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getComprehensiveReport);
-router.get('/product-margin', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getProductProfitabilityReport);
+router.get('/product-margin', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.getProductProfitabilityReport);
 router.get('/export', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF), reportController_1.exportReportFile);
 exports.default = router;

@@ -227,7 +227,12 @@ async function deletePlant(req, res, next) {
             plant.isActive = false;
             plant.code = `${plant.code}_DEL_${Date.now()}`;
             await plant.save();
-            await models_1.User.updateMany({ plantId: plant._id, isActive: false }, { $set: { isDeleted: true } });
+            const inactiveUsers = await models_1.User.find({ plantId: plant._id, isActive: false, isDeleted: false });
+            for (const u of inactiveUsers) {
+                u.isDeleted = true;
+                u.email = `deleted_${Date.now()}_${u.email}`;
+                await u.save();
+            }
         }
         else {
             await models_1.User.deleteMany({ plantId: plant._id, isActive: false });
@@ -373,7 +378,12 @@ async function deleteShop(req, res, next) {
             shop.isActive = false;
             shop.code = `${shop.code}_DEL_${Date.now()}`;
             await shop.save();
-            await models_1.User.updateMany({ shopId: shop._id, isActive: false }, { $set: { isDeleted: true } });
+            const inactiveUsers = await models_1.User.find({ shopId: shop._id, isActive: false, isDeleted: false });
+            for (const u of inactiveUsers) {
+                u.isDeleted = true;
+                u.email = `deleted_${Date.now()}_${u.email}`;
+                await u.save();
+            }
         }
         else {
             await models_1.User.deleteMany({ shopId: shop._id, isActive: false });
@@ -467,16 +477,22 @@ async function createStaffUser(req, res, next) {
         if ([constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF].includes(role)) {
             if (!plantId)
                 return next(new apiResponse_1.AppError('plantId is required for Plant roles', 400, 'PLANT_REQUIRED'));
+            shopId = null;
             const plant = await models_1.Plant.findOne({ _id: plantId, organizationId: req.scope.organizationId, isDeleted: false }).lean();
             if (!plant)
                 return next(new apiResponse_1.AppError('Assigned plant not found', 404, 'PLANT_NOT_FOUND'));
         }
-        if ([constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY].includes(role)) {
+        else if ([constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.DELIVERY_BOY].includes(role)) {
             if (!shopId)
                 return next(new apiResponse_1.AppError('shopId is required for Shop and Delivery roles', 400, 'SHOP_REQUIRED'));
+            plantId = null;
             const shop = await models_1.Shop.findOne({ _id: shopId, organizationId: req.scope.organizationId, isDeleted: false }).lean();
             if (!shop)
                 return next(new apiResponse_1.AppError('Assigned shop not found', 404, 'SHOP_NOT_FOUND'));
+        }
+        else {
+            plantId = null;
+            shopId = null;
         }
         const exists = await models_1.User.findOne({ email: email.toLowerCase().trim() });
         if (exists) {

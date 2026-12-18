@@ -87,15 +87,17 @@ async function listCustomers(req, res, next) {
             models_1.Customer.countDocuments(filter),
         ]);
         const shopId = req.scope.shopId || req.query.shopId || null;
+        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
         const enriched = customers.map((c) => {
             const shopAcc = shopId
                 ? c.shopAccounts?.find((a) => String(a.shopId) === String(shopId))
                 : null;
-            const totalOutstanding = shopAcc
-                ? shopAcc.currentOutstanding
+            const totalOutstanding = shopId
+                ? (shopAcc ? shopAcc.currentOutstanding : 0)
                 : (c.shopAccounts || []).reduce((s, a) => s + a.currentOutstanding, 0);
             return {
                 ...c,
+                ...(isShopRole ? { shopAccounts: shopAcc ? [shopAcc] : [] } : {}),
                 shopAccount: shopAcc || null,
                 outstandingBalance: totalOutstanding,
             };
@@ -235,6 +237,15 @@ async function collectCustomerPayment(req, res, next) {
                 if (existing)
                     return { ledger: existing, duplicatePrevented: true };
             }
+            const freshCustomer = await models_1.Customer.findById(req.params.id).session(session || null).lean();
+            const shopAcc = freshCustomer?.shopAccounts?.find((a) => String(a.shopId) === String(shopId));
+            const outstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
+            if (outstanding <= 0) {
+                throw new apiResponse_1.AppError('No pending balance due from this customer at this shop', 400, 'NO_PENDING_BALANCE');
+            }
+            if (amount > outstanding + 0.01) {
+                throw new apiResponse_1.AppError(`Payment amount (₹${amount}) cannot exceed outstanding balance (₹${outstanding})`, 400, 'EXCEEDS_OUTSTANDING');
+            }
             const ledger = await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
                 organizationId: req.scope.organizationId,
                 shopId,
@@ -255,7 +266,7 @@ async function collectCustomerPayment(req, res, next) {
                     shopId,
                     referenceType: 'CUSTOMER_LEDGER',
                     referenceId: ledger._id,
-                    idempotencyKey: idempotencyKey ? `PAY:${idempotencyKey}` : undefined,
+                    idempotencyKey: idempotencyKey ? `PAY:${shopId}:${idempotencyKey}` : undefined,
                     customerId: req.params.id,
                     paymentMethod,
                     direction: 'IN',
@@ -272,7 +283,7 @@ async function collectCustomerPayment(req, res, next) {
                 locationType: 'SHOP',
                 shopId,
                 accountType: galaType,
-                idempotencyKey: idempotencyKey ? `GALA:${idempotencyKey}` : undefined,
+                idempotencyKey: idempotencyKey ? `GALA:${shopId}:${idempotencyKey}` : undefined,
                 transactionType: 'CUSTOMER_PAYMENT_IN',
                 direction: 'IN',
                 amount,
@@ -283,7 +294,7 @@ async function collectCustomerPayment(req, res, next) {
             }, session);
             return { ledger, duplicatePrevented: false };
         });
-        return (0, apiResponse_1.sendSuccess)(res, result, 'Customer payment collected and Gala updated', 201);
+        return (0, apiResponse_1.sendSuccess)(res, result, 'Customer payment collected and Gala updated', result.duplicatePrevented ? 200 : 201);
     }
     catch (err) {
         next(err);
@@ -353,7 +364,10 @@ async function deleteMyAddress(req, res, next) {
     try {
         if (!req.user.customerId)
             return next(new apiResponse_1.AppError('Customer profile not found', 404, 'CUSTOMER_NOT_FOUND'));
-        await models_1.CustomerAddress.deleteOne({ _id: req.params.id, customerId: req.user.customerId });
+        const deleted = await models_1.CustomerAddress.deleteOne({ _id: req.params.id, customerId: req.user.customerId });
+        if (!deleted.deletedCount) {
+            return next(new apiResponse_1.AppError('Address not found', 404, 'ADDRESS_NOT_FOUND'));
+        }
         return (0, apiResponse_1.sendSuccess)(res, null, 'Address removed');
     }
     catch (err) {

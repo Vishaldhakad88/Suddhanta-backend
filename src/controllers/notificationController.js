@@ -5,13 +5,14 @@ exports.markNotificationRead = markNotificationRead;
 exports.markAllNotificationsRead = markAllNotificationsRead;
 const models_1 = require("../models");
 const apiResponse_1 = require("../utils/apiResponse");
+const constants_1 = require("../utils/constants");
 function buildNotificationScopeFilter(user, organizationId) {
     const orClauses = [{ userId: user.id }];
-    if (user.shopId)
+    if (user.shopId && [constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF].includes(user.role))
         orClauses.push({ shopId: user.shopId, userId: null });
-    if (user.plantId)
+    if (user.plantId && [constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF].includes(user.role))
         orClauses.push({ plantId: user.plantId, userId: null });
-    if (user.role === 'SUPER_ADMIN')
+    if (user.role === constants_1.ROLES.SUPER_ADMIN)
         orClauses.push({ targetRole: 'SUPER_ADMIN' });
     return {
         organizationId,
@@ -20,11 +21,11 @@ function buildNotificationScopeFilter(user, organizationId) {
 }
 async function listMyNotifications(req, res, next) {
     try {
-        const rows = await models_1.Notification.find(buildNotificationScopeFilter(req.user, req.scope.organizationId))
-            .sort({ createdAt: -1 })
-            .limit(40)
-            .lean();
-        const unreadCount = rows.filter((n) => !n.isRead).length;
+        const filter = buildNotificationScopeFilter(req.user, req.scope.organizationId);
+        const [rows, unreadCount] = await Promise.all([
+            models_1.Notification.find(filter).sort({ createdAt: -1 }).limit(40).lean(),
+            models_1.Notification.countDocuments({ ...filter, isRead: false }),
+        ]);
         return (0, apiResponse_1.sendSuccess)(res, { notifications: rows, unreadCount });
     }
     catch (err) {

@@ -24,16 +24,27 @@ async function addStock(input, session) {
         productId: new mongoose_1.default.Types.ObjectId(input.productId),
         batchNumber,
     };
+    let effectiveCostPrice = input.costPrice;
+    if (input.costPrice !== undefined && input.costPrice >= 0) {
+        const existingInv = await models_1.Inventory.findOne(filter).session(session || null).lean();
+        if (existingInv && existingInv.quantityOnHand > 0 && (existingInv.costPrice ?? 0) >= 0) {
+            const totalQty = existingInv.quantityOnHand + input.quantity;
+            effectiveCostPrice = totalQty > 0
+                ? Number((((existingInv.quantityOnHand * (existingInv.costPrice || 0)) + (input.quantity * input.costPrice)) / totalQty).toFixed(2))
+                : input.costPrice;
+        }
+    }
+    const setOnInsertFields = {
+        ...filter,
+        manufacturedDate: input.manufacturedDate || new Date(),
+        expiryDate: input.expiryDate || null,
+        quantityReserved: 0,
+        ...(effectiveCostPrice === undefined ? { costPrice: 0 } : {}),
+    };
     let inv = await models_1.Inventory.findOneAndUpdate(filter, {
         $inc: { quantityOnHand: input.quantity },
-        $setOnInsert: {
-            ...filter,
-            manufacturedDate: input.manufacturedDate || new Date(),
-            expiryDate: input.expiryDate || null,
-            quantityReserved: 0,
-            costPrice: input.costPrice ?? 0,
-        },
-        ...(input.costPrice !== undefined ? { $set: { costPrice: input.costPrice } } : {}),
+        $setOnInsert: setOnInsertFields,
+        ...(effectiveCostPrice !== undefined ? { $set: { costPrice: effectiveCostPrice } } : {}),
     }, { new: true, upsert: true, session: session || undefined });
     if (inv && !inv.expiryDate && input.expiryDate) {
         inv = await models_1.Inventory.findOneAndUpdate({ _id: inv._id }, { $set: { expiryDate: input.expiryDate } }, { new: true, session: session || undefined });
@@ -136,7 +147,23 @@ async function deductStockFEFO(input, session) {
             costPrice: batch.costPrice,
             expiryDate: batch.expiryDate,
         });
+        await models_1.ProductionBatch.findOneAndUpdate({
+            organizationId: input.organizationId,
+            locationType: input.locationType,
+            plantId: input.plantId || null,
+            shopId: input.shopId || null,
+            productId: input.productId,
+            batchNumber: batch.batchNumber,
+            remainingQuantity: { $gte: take },
+        }, { $inc: { remainingQuantity: -take } }, { new: true, session: session || undefined }).then(async (pb) => {
+            if (pb && pb.remainingQuantity <= 0.0001) {
+                await models_1.ProductionBatch.updateOne({ _id: pb._id }, { $set: { remainingQuantity: 0, status: 'DEPLETED' } }, session ? { session } : undefined);
+            }
+        });
         remaining = Number((remaining - take).toFixed(4));
+    }
+    if (remaining > 1e-4) {
+        throw new apiResponse_1.AppError('Insufficient stock to fulfill full deduction quantity', 400, 'INSUFFICIENT_STOCK');
     }
     return allocations;
 }
@@ -205,11 +232,15 @@ async function reserveStockFEFO(params, session) {
 }
 async function releaseOrderReservations(params, session) {
     const reservations = await models_1.InventoryReservation.find({
+        organizationId: params.organizationId,
         orderId: params.orderId,
         status: 'RESERVED',
     }).session(session || null);
     for (const resv of reservations) {
         const updated = await models_1.Inventory.findOneAndUpdate({ _id: resv.inventoryId, quantityReserved: { $gte: resv.quantity } }, { $inc: { quantityReserved: -resv.quantity } }, { new: true, session: session || undefined });
+        if (!updated) {
+            throw new apiResponse_1.AppError('Failed to release reserved stock for order', 409, 'RESERVATION_RELEASE_ERROR');
+        }
         resv.status = 'RELEASED';
         await resv.save(session ? { session } : undefined);
         await models_1.StockMovement.create([
@@ -221,7 +252,7 @@ async function releaseOrderReservations(params, session) {
                 batchNumber: resv.batchNumber,
                 movementType: 'RELEASE',
                 quantityChange: 0,
-                balanceAfter: updated ? updated.quantityOnHand : 0,
+                balanceAfter: updated.quantityOnHand,
                 referenceType: 'ORDER',
                 referenceId: params.orderId,
                 reason: params.reason || 'Released reserved stock',
@@ -232,6 +263,7 @@ async function releaseOrderReservations(params, session) {
 }
 async function commitOrderReservations(params, session) {
     const reservations = await models_1.InventoryReservation.find({
+        organizationId: params.organizationId,
         orderId: params.orderId,
         status: 'RESERVED',
     }).session(session || null);
@@ -249,6 +281,18 @@ async function commitOrderReservations(params, session) {
         if (!updated) {
             throw new apiResponse_1.AppError('Failed to commit reserved stock for order', 409, 'RESERVATION_COMMIT_ERROR');
         }
+        await models_1.ProductionBatch.findOneAndUpdate({
+            organizationId: params.organizationId,
+            locationType: 'SHOP',
+            shopId: resv.shopId,
+            productId: resv.productId,
+            batchNumber: resv.batchNumber,
+            remainingQuantity: { $gte: resv.quantity },
+        }, { $inc: { remainingQuantity: -resv.quantity } }, { new: true, session: session || undefined }).then(async (pb) => {
+            if (pb && pb.remainingQuantity <= 0.0001) {
+                await models_1.ProductionBatch.updateOne({ _id: pb._id }, { $set: { remainingQuantity: 0, status: 'DEPLETED' } }, session ? { session } : undefined);
+            }
+        });
         resv.status = 'COMMITTED';
         await resv.save(session ? { session } : undefined);
         await models_1.StockMovement.create([

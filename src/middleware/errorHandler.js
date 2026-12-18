@@ -37,7 +37,7 @@ function errorHandler(err, _req, res, _next) {
             code: 'MONGOOSE_VALIDATION_ERROR',
         });
     }
-    if (err.name === 'CastError') {
+    if (err.name === 'CastError' || err.name === 'BSONError') {
         return res.status(400).json({
             success: false,
             message: 'Invalid identifier format',

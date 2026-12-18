@@ -20,14 +20,38 @@ async function authenticate(req, _res, next) {
         if (!user || user.isDeleted || !user.isActive) {
             return next(new apiResponse_1.AppError('Account is inactive or does not exist', 401, 'UNAUTHORIZED'));
         }
-        if (user.shopId) {
-            const shop = await models_1.Shop.findById(user.shopId).select('isActive isDeleted').lean();
+        let effectiveRole = user.role;
+        let effectivePlantId = user.plantId ? String(user.plantId) : null;
+        let effectiveShopId = user.shopId ? String(user.shopId) : null;
+        let isImpersonating = false;
+        let originalRole = user.role;
+        if (user.role === constants_1.ROLES.SUPER_ADMIN &&
+            decoded.actingRole &&
+            [constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.SHOP_ADMIN].includes(decoded.actingRole)) {
+            if (decoded.actingRole === constants_1.ROLES.PLANT_ADMIN && decoded.plantId) {
+                effectiveRole = constants_1.ROLES.PLANT_ADMIN;
+                effectivePlantId = String(decoded.plantId);
+                effectiveShopId = null;
+                isImpersonating = true;
+                originalRole = constants_1.ROLES.SUPER_ADMIN;
+            }
+            else if (decoded.actingRole === constants_1.ROLES.SHOP_ADMIN && decoded.shopId) {
+                effectiveRole = constants_1.ROLES.SHOP_ADMIN;
+                effectivePlantId = null;
+                effectiveShopId = String(decoded.shopId);
+                isImpersonating = true;
+                originalRole = constants_1.ROLES.SUPER_ADMIN;
+            }
+        }
+        const isAuthSwitchOrExit = req.originalUrl?.includes('/auth/exit-location') || req.originalUrl?.includes('/auth/switch-location');
+        if (!isAuthSwitchOrExit && effectiveShopId) {
+            const shop = await models_1.Shop.findOne({ _id: effectiveShopId, organizationId: user.organizationId }).select('isActive isDeleted').lean();
             if (!shop || shop.isDeleted || !shop.isActive) {
                 return next(new apiResponse_1.AppError('Your assigned shop has been deactivated', 401, 'SHOP_INACTIVE'));
             }
         }
-        if (user.plantId) {
-            const plant = await models_1.Plant.findById(user.plantId).select('isActive isDeleted').lean();
+        if (!isAuthSwitchOrExit && effectivePlantId) {
+            const plant = await models_1.Plant.findOne({ _id: effectivePlantId, organizationId: user.organizationId }).select('isActive isDeleted').lean();
             if (!plant || plant.isDeleted || !plant.isActive) {
                 return next(new apiResponse_1.AppError('Your assigned plant has been deactivated', 401, 'PLANT_INACTIVE'));
             }
@@ -38,10 +62,12 @@ async function authenticate(req, _res, next) {
             name: user.name,
             email: user.email,
             phone: user.phone,
-            role: user.role,
-            plantId: user.plantId ? String(user.plantId) : null,
-            shopId: user.shopId ? String(user.shopId) : null,
+            role: effectiveRole,
+            plantId: effectivePlantId,
+            shopId: effectiveShopId,
             customerId: user.customerId ? String(user.customerId) : null,
+            isImpersonating,
+            originalRole,
         };
         next();
     }
@@ -125,16 +151,22 @@ function enforceLocationScope(req, _res, next) {
         if (requestedPlantId && String(requestedPlantId) !== String(plantId)) {
             return next(new apiResponse_1.AppError('Cross-plant access is strictly forbidden', 403, 'CROSS_PLANT_FORBIDDEN'));
         }
+        if (requestedShopId) {
+            return next(new apiResponse_1.AppError('Plant users cannot query shop-scoped resources directly', 403, 'FORBIDDEN'));
+        }
         req.scope = {
             organizationId,
             plantId,
-            shopId: requestedShopId || null, // allowed as destination shop during plant->shop transfer
+            shopId: null,
             customerId: null,
             deliveryBoyId: null,
         };
         return next();
     }
     if (role === constants_1.ROLES.DELIVERY_BOY) {
+        if (requestedPlantId || (requestedShopId && String(requestedShopId) !== String(shopId))) {
+            return next(new apiResponse_1.AppError('Cross-location access is strictly forbidden', 403, 'FORBIDDEN'));
+        }
         req.scope = {
             organizationId,
             plantId: null,

@@ -37,7 +37,9 @@ exports.ProductionBatch = void 0;
 const mongoose_1 = __importStar(require("mongoose"));
 const productionBatchSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
-    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', required: true },
+    locationType: { type: String, enum: ['PLANT', 'SHOP'], default: 'PLANT' },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
     productionId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Production', required: true },
     productId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', required: true },
     batchNumber: { type: String, required: true, uppercase: true, trim: true },
@@ -48,5 +50,5 @@ const productionBatchSchema = new mongoose_1.Schema({
     costPerUnit: { type: Number, default: 0, min: 0 },
     status: { type: String, enum: ['ACTIVE', 'DEPLETED', 'EXPIRED'], default: 'ACTIVE' },
 }, { timestamps: true, collection: 'productionBatches' });
-productionBatchSchema.index({ organizationId: 1, plantId: 1, productId: 1, expiryDate: 1 });
+productionBatchSchema.index({ organizationId: 1, plantId: 1, shopId: 1, productId: 1, expiryDate: 1 });
 exports.ProductionBatch = mongoose_1.default.model('ProductionBatch', productionBatchSchema);

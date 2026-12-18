@@ -121,7 +121,7 @@ async function listSales(req, res, next) {
         if (req.query.status)
             filter.status = req.query.status;
         if (req.query.search) {
-            const rx = new RegExp(String(req.query.search), 'i');
+            const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search).trim()), 'i');
             filter.$or = [{ invoiceNumber: rx }, { customerName: rx }, { customerPhone: rx }];
         }
         const [sales, total] = await Promise.all([

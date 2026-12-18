@@ -140,10 +140,15 @@ async function listProducts(req, res, next) {
             models_1.Product.countDocuments(filter),
         ]);
         const shopIdForPrice = req.user?.shopId || req.query.shopId || null;
-        const enriched = products.map((p) => ({
-            ...p,
-            effectiveSellingPrice: (0, models_1.resolveProductPriceForShop)(p, shopIdForPrice),
-        }));
+        const isPublicOrCustomer = !req.user || req.user.role === constants_1.ROLES.CUSTOMER;
+        const enriched = products.map((p) => {
+            const effectiveSellingPrice = (0, models_1.resolveProductPriceForShop)(p, shopIdForPrice);
+            if (isPublicOrCustomer) {
+                const { purchasePrice, shopPrices, ...safeProd } = p;
+                return { ...safeProd, effectiveSellingPrice };
+            }
+            return { ...p, effectiveSellingPrice };
+        });
         return (0, apiResponse_1.sendSuccess)(res, enriched, 'Products fetched', 200, {
             page,
             limit,
@@ -172,6 +177,7 @@ async function getProductById(req, res, next) {
         if (!product)
             return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
         const shopIdForPrice = req.user?.shopId || req.query.shopId || null;
+        const isPublicOrCustomer = !req.user || req.user.role === constants_1.ROLES.CUSTOMER;
         const related = await models_1.Product.find({
             organizationId: orgId,
             categoryId: product.categoryId?._id || product.categoryId,
@@ -181,13 +187,17 @@ async function getProductById(req, res, next) {
         })
             .limit(4)
             .lean();
+        const sanitizeProd = (item) => {
+            const effectiveSellingPrice = (0, models_1.resolveProductPriceForShop)(item, shopIdForPrice);
+            if (isPublicOrCustomer) {
+                const { purchasePrice, shopPrices, ...safeItem } = item;
+                return { ...safeItem, effectiveSellingPrice };
+            }
+            return { ...item, effectiveSellingPrice };
+        };
         return (0, apiResponse_1.sendSuccess)(res, {
-            ...product,
-            effectiveSellingPrice: (0, models_1.resolveProductPriceForShop)(product, shopIdForPrice),
-            relatedProducts: related.map((r) => ({
-                ...r,
-                effectiveSellingPrice: (0, models_1.resolveProductPriceForShop)(r, shopIdForPrice),
-            })),
+            ...sanitizeProd(product),
+            relatedProducts: related.map(sanitizeProd),
         });
     }
     catch (err) {
@@ -223,7 +233,7 @@ async function updateProduct(req, res, next) {
         if (typeof payload.sku === 'string') {
             payload.sku = payload.sku.toUpperCase().trim();
         }
-        const updated = await models_1.Product.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: payload }, { new: true });
+        const updated = await models_1.Product.findOneAndUpdate({ _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: false }, { $set: payload }, { new: true, runValidators: true });
         if (!updated)
             return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
         await (0, auditService_1.recordAuditLog)({

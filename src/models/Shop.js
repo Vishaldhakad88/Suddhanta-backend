@@ -49,6 +49,12 @@ const shopSchema = new mongoose_1.Schema({
     upiId: { type: String, default: '', trim: true },
     deliveryChargeOverride: { type: Number, default: null, min: 0 },
     minOrderAmountOverride: { type: Number, default: null, min: 0 },
+    milkFatRates: {
+        cowRatePerFat: { type: Number, default: 7.5, min: 0 },
+        buffaloRatePerFat: { type: Number, default: 8.5, min: 0 },
+        mixedRatePerFat: { type: Number, default: 8.0, min: 0 },
+    },
+    looseMilkProductId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', default: null },
     isActive: { type: Boolean, default: true },
     isDeleted: { type: Boolean, default: false },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
