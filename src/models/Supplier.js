@@ -60,4 +60,5 @@ const supplierSchema = new mongoose_1.Schema({
 supplierSchema.index({ organizationId: 1, plantId: 1, supplierType: 1 });
 supplierSchema.index({ organizationId: 1, shopId: 1, supplierType: 1 });
 supplierSchema.index({ organizationId: 1, farmerCode: 1 });
+supplierSchema.index({ organizationId: 1, phone: 1 });
 exports.Supplier = mongoose_1.default.model('Supplier', supplierSchema);

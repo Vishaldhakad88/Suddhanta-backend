@@ -67,6 +67,6 @@ const paymentSchema = new mongoose_1.Schema({
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'payments' });
 paymentSchema.index({ organizationId: 1, shopId: 1, plantId: 1, createdAt: -1 });
-paymentSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
+paymentSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 paymentSchema.index({ referenceType: 1, referenceId: 1 });
 exports.Payment = mongoose_1.default.model('Payment', paymentSchema);

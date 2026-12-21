@@ -212,7 +212,7 @@ async function deletePlant(req, res, next) {
         });
         if (activeStaffCount > 0)
             return next(new apiResponse_1.AppError('Deactivate or reassign active plant staff before removing this plant', 400, 'ACTIVE_STAFF_EXISTS'));
-        const [milkCnt, prodCnt, purchCnt, transferCnt, invCnt, expCnt, galaTxCnt] = await Promise.all([
+        const [milkCnt, prodCnt, purchCnt, transferCnt, invCnt, expCnt, galaTxCnt, saleCnt, orderCnt, ledgerCnt, custPlantCnt] = await Promise.all([
             models_1.MilkCollection.countDocuments({ plantId: plant._id }),
             models_1.Production.countDocuments({ plantId: plant._id }),
             models_1.Purchase.countDocuments({ plantId: plant._id }),
@@ -220,8 +220,12 @@ async function deletePlant(req, res, next) {
             models_1.Inventory.countDocuments({ plantId: plant._id }),
             models_1.Expense.countDocuments({ plantId: plant._id }),
             models_1.GalaTransaction.countDocuments({ plantId: plant._id }),
+            models_1.Sale.countDocuments({ plantId: plant._id }),
+            models_1.Order.countDocuments({ assignedPlantId: plant._id }),
+            models_1.CustomerLedger.countDocuments({ plantId: plant._id }),
+            models_1.Customer.countDocuments({ 'plantAccounts.plantId': plant._id }),
         ]);
-        const hasHistory = milkCnt + prodCnt + purchCnt + transferCnt + invCnt + expCnt + galaTxCnt > 0;
+        const hasHistory = milkCnt + prodCnt + purchCnt + transferCnt + invCnt + expCnt + galaTxCnt + saleCnt + orderCnt + ledgerCnt + custPlantCnt > 0;
         if (hasHistory) {
             plant.isDeleted = true;
             plant.isActive = false;

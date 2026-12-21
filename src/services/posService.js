@@ -25,11 +25,18 @@ async function createCounterSale(input) {
     if (!input.items || input.items.length === 0) {
         throw new apiResponse_1.AppError('At least one product item is required', 400, 'EMPTY_CART');
     }
+    const isPlant = input.locationType === 'PLANT' || (!input.shopId && Boolean(input.plantId));
+    const locType = isPlant ? 'PLANT' : 'SHOP';
+    const locShopId = isPlant ? null : input.shopId;
+    const locPlantId = isPlant ? input.plantId : null;
+    const resolvedIdempKey = input.idempotencyKey
+        ? (isPlant && !String(input.idempotencyKey).startsWith('PLANT:') ? `PLANT:${locPlantId}:${input.idempotencyKey}` : input.idempotencyKey)
+        : (isPlant ? `PLANT:${locPlantId}:AUTO:${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : undefined);
     return (0, transaction_1.runInTransaction)(async (session) => {
-        if (input.idempotencyKey) {
+        if (resolvedIdempKey) {
             const existing = await models_1.Sale.findOne({
-                shopId: input.shopId,
-                idempotencyKey: input.idempotencyKey,
+                ...(isPlant ? { plantId: locPlantId } : { shopId: locShopId }),
+                idempotencyKey: resolvedIdempKey,
             }).session(session || null);
             if (existing) {
                 const items = await models_1.SaleItem.find({ saleId: existing._id }).session(session || null);
@@ -37,9 +44,17 @@ async function createCounterSale(input) {
                 return { sale: existing, items, invoice, duplicatePrevented: true };
             }
         }
-        const shop = await models_1.Shop.findOne({ _id: input.shopId, organizationId: input.organizationId, isActive: true, isDeleted: false }).session(session || null);
-        if (!shop) {
-            throw new apiResponse_1.AppError('Shop not found or inactive', 404, 'SHOP_NOT_FOUND');
+        if (isPlant) {
+            const plant = await models_1.Plant.findOne({ _id: locPlantId, organizationId: input.organizationId, isActive: true, isDeleted: false }).session(session || null);
+            if (!plant) {
+                throw new apiResponse_1.AppError('Plant not found or inactive', 404, 'PLANT_NOT_FOUND');
+            }
+        }
+        else {
+            const shop = await models_1.Shop.findOne({ _id: locShopId, organizationId: input.organizationId, isActive: true, isDeleted: false }).session(session || null);
+            if (!shop) {
+                throw new apiResponse_1.AppError('Shop not found or inactive', 404, 'SHOP_NOT_FOUND');
+            }
         }
         const settings = await models_1.BusinessSettings.findOne({ organizationId: input.organizationId }).session(session || null);
         const taxEnabled = settings?.taxEnabled ?? true;
@@ -51,14 +66,20 @@ async function createCounterSale(input) {
                 _id: input.customerId,
                 organizationId: input.organizationId,
                 isActive: { $ne: false },
-                $or: [
-                    { 'shopAccounts.shopId': input.shopId },
-                    { createdByShopId: input.shopId },
-                    { userId: { $ne: null } },
-                ],
+                $or: isPlant
+                    ? [
+                        { 'plantAccounts.plantId': locPlantId },
+                        { createdByPlantId: locPlantId },
+                        { userId: { $ne: null } },
+                    ]
+                    : [
+                        { 'shopAccounts.shopId': locShopId },
+                        { createdByShopId: locShopId },
+                        { userId: { $ne: null } },
+                    ],
             }).session(session || null);
             if (!customerDoc) {
-                throw new apiResponse_1.AppError('Selected customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND');
+                throw new apiResponse_1.AppError(`Selected customer not found for this ${isPlant ? 'plant' : 'shop'}`, 404, 'CUSTOMER_NOT_FOUND');
             }
             customerName = customerDoc.name;
             customerPhone = customerDoc.phone;
@@ -77,7 +98,7 @@ async function createCounterSale(input) {
             if (!product) {
                 throw new apiResponse_1.AppError(`Product not found: ${line.productId}`, 404, 'PRODUCT_NOT_FOUND');
             }
-            const unitPrice = (0, models_1.resolveProductPriceForShop)(product, input.shopId);
+            const unitPrice = isPlant ? product.defaultSellingPrice : (0, models_1.resolveProductPriceForShop)(product, locShopId);
             const lineGross = Number((unitPrice * line.quantity).toFixed(2));
             const lineDiscount = Math.min(lineGross, Number((line.discountAmount || 0).toFixed(2)));
             const taxable = lineGross - lineDiscount;
@@ -89,14 +110,15 @@ async function createCounterSale(input) {
             totalTax += taxAmount;
             const allocations = await (0, inventoryService_1.deductStockFEFO)({
                 organizationId: input.organizationId,
-                locationType: 'SHOP',
-                shopId: input.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 productId: String(product._id),
                 quantity: line.quantity,
                 movementType: 'SALE',
                 referenceType: 'SALE',
                 referenceId: String(saleObjectId),
-                reason: `POS Counter Sale`,
+                reason: `${isPlant ? 'Plant' : 'POS'} Counter Sale`,
                 createdBy: input.userId,
             }, session);
             // Record one SaleItem per batch allocation for accurate batch traceability
@@ -144,7 +166,7 @@ async function createCounterSale(input) {
         }
         else if (input.paymentMethod === 'CREDIT') {
             if (!customerDoc) {
-                throw new apiResponse_1.AppError('Credit / Udhar sale requires selecting a registered customer', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
+                throw new apiResponse_1.AppError('Credit sale requires selecting a registered customer', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
             }
             creditAmount = totalAmount;
         }
@@ -157,23 +179,25 @@ async function createCounterSale(input) {
             }
             creditAmount = Math.max(0, Number((totalAmount - totalPaid).toFixed(2)));
             if (creditAmount > 0 && !customerDoc) {
-                throw new apiResponse_1.AppError('Unpaid balance requires a customer account for Udhar', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
+                throw new apiResponse_1.AppError('Unpaid balance requires a registered customer account for credit', 400, 'CUSTOMER_REQUIRED_FOR_CREDIT');
             }
         }
         let ledgerNoteSuffix = 'Credit purchase';
         if (creditAmount > 0 && customerDoc) {
-            const shopAcc = customerDoc.shopAccounts?.find((a) => String(a.shopId) === String(input.shopId));
-            const prevOutstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
+            const locAcc = isPlant
+                ? customerDoc.plantAccounts?.find((a) => String(a.plantId) === String(locPlantId))
+                : customerDoc.shopAccounts?.find((a) => String(a.shopId) === String(locShopId));
+            const prevOutstanding = Number((locAcc?.currentOutstanding || 0).toFixed(2));
             const nextOutstanding = Number((prevOutstanding + creditAmount).toFixed(2));
-            const creditLimit = shopAcc?.creditLimit ?? 5000;
+            const creditLimit = locAcc?.creditLimit ?? 5000;
             if (nextOutstanding > 0 && nextOutstanding > creditLimit + 0.01) {
-                throw new apiResponse_1.AppError(`Credit limit (₹${creditLimit}) exceeded. Current + New Udhar = ₹${nextOutstanding}`, 400, 'CREDIT_LIMIT_EXCEEDED');
+                throw new apiResponse_1.AppError(`Credit limit (₹${creditLimit}) exceeded. Current + New Credit = ₹${nextOutstanding}`, 400, 'CREDIT_LIMIT_EXCEEDED');
             }
             if (prevOutstanding < 0 && nextOutstanding <= 0) {
                 ledgerNoteSuffix = 'Advance / Pre-paid deduction';
             }
             else if (prevOutstanding < 0 && nextOutstanding > 0) {
-                ledgerNoteSuffix = 'Advance used + Udhar';
+                ledgerNoteSuffix = 'Advance used + Credit';
             }
         }
         const paidAmount = Number((cashPaid + onlinePaid).toFixed(2));
@@ -182,9 +206,11 @@ async function createCounterSale(input) {
             {
                 _id: saleObjectId,
                 organizationId: input.organizationId,
-                shopId: input.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 invoiceNumber,
-                idempotencyKey: input.idempotencyKey,
+                idempotencyKey: resolvedIdempKey,
                 customerId: customerDoc ? customerDoc._id : null,
                 customerName,
                 customerPhone,
@@ -205,13 +231,17 @@ async function createCounterSale(input) {
         const saleItemDocs = await models_1.SaleItem.insertMany(preparedItems.map((item) => ({
             ...item,
             organizationId: input.organizationId,
-            shopId: input.shopId,
+            locationType: locType,
+            shopId: locShopId,
+            plantId: locPlantId,
             saleId: sale._id,
         })), { session: session || undefined });
         const [invoice] = await models_1.Invoice.create([
             {
                 organizationId: input.organizationId,
-                shopId: input.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 invoiceNumber,
                 saleId: sale._id,
                 customerId: customerDoc ? customerDoc._id : null,
@@ -239,16 +269,18 @@ async function createCounterSale(input) {
                 issuedAt: new Date(),
             },
         ], session ? { session } : undefined);
+        const locKeyPrefix = isPlant ? `PLANT:${locPlantId}` : String(locShopId);
         // Record Cash Gala if cashPaid > 0
         if (cashPaid > 0) {
             await models_1.Payment.create([
                 {
                     organizationId: input.organizationId,
-                    locationType: 'SHOP',
-                    shopId: input.shopId,
+                    locationType: locType,
+                    shopId: locShopId,
+                    plantId: locPlantId,
                     referenceType: 'SALE',
                     referenceId: sale._id,
-                    idempotencyKey: input.idempotencyKey ? `${input.shopId}:${input.idempotencyKey}:CASH` : undefined,
+                    idempotencyKey: resolvedIdempKey ? `${locKeyPrefix}:${resolvedIdempKey}:CASH` : undefined,
                     customerId: customerDoc ? customerDoc._id : null,
                     paymentMethod: 'CASH',
                     direction: 'IN',
@@ -262,10 +294,11 @@ async function createCounterSale(input) {
             ], session ? { session } : undefined);
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: input.organizationId,
-                locationType: 'SHOP',
-                shopId: input.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 accountType: constants_1.GALA_TYPES.CASH_GALA,
-                idempotencyKey: input.idempotencyKey ? `GALA:${input.shopId}:${input.idempotencyKey}:CASH` : undefined,
+                idempotencyKey: resolvedIdempKey ? `GALA:${locKeyPrefix}:${resolvedIdempKey}:CASH` : undefined,
                 transactionType: 'SALE_IN',
                 direction: 'IN',
                 amount: cashPaid,
@@ -280,11 +313,12 @@ async function createCounterSale(input) {
             await models_1.Payment.create([
                 {
                     organizationId: input.organizationId,
-                    locationType: 'SHOP',
-                    shopId: input.shopId,
+                    locationType: locType,
+                    shopId: locShopId,
+                    plantId: locPlantId,
                     referenceType: 'SALE',
                     referenceId: sale._id,
-                    idempotencyKey: input.idempotencyKey ? `${input.shopId}:${input.idempotencyKey}:UPI` : undefined,
+                    idempotencyKey: resolvedIdempKey ? `${locKeyPrefix}:${resolvedIdempKey}:UPI` : undefined,
                     customerId: customerDoc ? customerDoc._id : null,
                     paymentMethod: 'UPI',
                     direction: 'IN',
@@ -298,10 +332,11 @@ async function createCounterSale(input) {
             ], session ? { session } : undefined);
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: input.organizationId,
-                locationType: 'SHOP',
-                shopId: input.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 accountType: constants_1.GALA_TYPES.ONLINE_GALA,
-                idempotencyKey: input.idempotencyKey ? `GALA:${input.shopId}:${input.idempotencyKey}:UPI` : undefined,
+                idempotencyKey: resolvedIdempKey ? `GALA:${locKeyPrefix}:${resolvedIdempKey}:UPI` : undefined,
                 transactionType: 'SALE_IN',
                 direction: 'IN',
                 amount: onlinePaid,
@@ -315,9 +350,11 @@ async function createCounterSale(input) {
         if (creditAmount > 0 && customerDoc) {
             await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
                 organizationId: input.organizationId,
-                shopId: input.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 customerId: String(customerDoc._id),
-                idempotencyKey: input.idempotencyKey ? `LEDGER:${input.idempotencyKey}` : undefined,
+                idempotencyKey: resolvedIdempKey ? `LEDGER:${resolvedIdempKey}` : (isPlant ? `LEDGER:PLANT:${locPlantId}:${sale._id}` : undefined),
                 entryType: 'SALE_CREDIT',
                 referenceType: 'SALE',
                 referenceId: String(sale._id),
@@ -331,21 +368,26 @@ async function createCounterSale(input) {
             organizationId: input.organizationId,
             actorUserId: input.userId,
             actorRole: input.userRole,
-            shopId: input.shopId,
+            shopId: locShopId,
+            plantId: locPlantId,
             action: 'CREATE_POS_SALE',
             entityType: 'Sale',
             entityId: String(sale._id),
-            afterData: { invoiceNumber, totalAmount, paymentMethod: input.paymentMethod },
+            afterData: { locationType: locType, invoiceNumber, totalAmount, paymentMethod: input.paymentMethod },
         }, session);
         return { sale, items: saleItemDocs, invoice, duplicatePrevented: false };
     });
 }
 async function cancelOrReturnSale(params) {
+    const isPlant = params.locationType === 'PLANT' || (!params.shopId && Boolean(params.plantId));
+    const locType = isPlant ? 'PLANT' : 'SHOP';
+    const locShopId = isPlant ? null : params.shopId;
+    const locPlantId = isPlant ? params.plantId : null;
     return (0, transaction_1.runInTransaction)(async (session) => {
         const sale = await models_1.Sale.findOneAndUpdate({
             _id: params.saleId,
             organizationId: params.organizationId,
-            shopId: params.shopId,
+            ...(isPlant ? { plantId: locPlantId } : { shopId: locShopId }),
             status: 'COMPLETED',
         }, {
             $set: {
@@ -359,7 +401,7 @@ async function cancelOrReturnSale(params) {
             const existingSale = await models_1.Sale.findOne({
                 _id: params.saleId,
                 organizationId: params.organizationId,
-                shopId: params.shopId,
+                ...(isPlant ? { plantId: locPlantId } : { shopId: locShopId }),
             }).session(session || null);
             if (!existingSale) {
                 throw new apiResponse_1.AppError('Sale not found', 404, 'SALE_NOT_FOUND');
@@ -371,8 +413,9 @@ async function cancelOrReturnSale(params) {
         for (const item of saleItems) {
             await (0, inventoryService_1.addStock)({
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: params.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 productId: String(item.productId),
                 batchNumber: item.batchNumber,
                 quantity: item.quantity,
@@ -385,8 +428,8 @@ async function cancelOrReturnSale(params) {
             if (item.batchNumber) {
                 await models_1.ProductionBatch.updateOne({
                     organizationId: params.organizationId,
-                    locationType: 'SHOP',
-                    shopId: params.shopId,
+                    locationType: locType,
+                    ...(isPlant ? { plantId: locPlantId } : { shopId: locShopId }),
                     productId: item.productId,
                     batchNumber: item.batchNumber,
                 }, { $inc: { remainingQuantity: item.quantity }, $set: { status: 'ACTIVE' } }, session ? { session } : undefined);
@@ -396,8 +439,9 @@ async function cancelOrReturnSale(params) {
         if (sale.cashPaidAmount > 0) {
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: params.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 accountType: constants_1.GALA_TYPES.CASH_GALA,
                 idempotencyKey: `REVERSAL:${sale._id}:CASH`,
                 transactionType: 'REVERSAL',
@@ -413,8 +457,9 @@ async function cancelOrReturnSale(params) {
         if (sale.onlinePaidAmount > 0) {
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: params.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 accountType: constants_1.GALA_TYPES.ONLINE_GALA,
                 idempotencyKey: `REVERSAL:${sale._id}:UPI`,
                 transactionType: 'REVERSAL',
@@ -430,7 +475,9 @@ async function cancelOrReturnSale(params) {
         if (sale.creditAmount > 0 && sale.customerId) {
             await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
                 organizationId: params.organizationId,
-                shopId: params.shopId,
+                locationType: locType,
+                shopId: locShopId,
+                plantId: locPlantId,
                 customerId: String(sale.customerId),
                 idempotencyKey: `REVERSAL:LEDGER:${sale._id}`,
                 entryType: 'RETURN_CREDIT',
@@ -448,7 +495,8 @@ async function cancelOrReturnSale(params) {
             organizationId: params.organizationId,
             actorUserId: params.userId,
             actorRole: params.userRole,
-            shopId: params.shopId,
+            shopId: locShopId,
+            plantId: locPlantId,
             action: `SALE_${params.mode}`,
             entityType: 'Sale',
             entityId: String(sale._id),

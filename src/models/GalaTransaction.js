@@ -72,6 +72,6 @@ const galaTransactionSchema = new mongoose_1.Schema({
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'galaTransactions' });
 galaTransactionSchema.index({ galaAccountId: 1, createdAt: -1 });
-galaTransactionSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
+galaTransactionSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 galaTransactionSchema.index({ shopId: 1, plantId: 1, createdAt: -1 });
 exports.GalaTransaction = mongoose_1.default.model('GalaTransaction', galaTransactionSchema);

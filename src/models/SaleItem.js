@@ -37,7 +37,9 @@ exports.SaleItem = void 0;
 const mongoose_1 = __importStar(require("mongoose"));
 const saleItemSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
-    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', required: true },
+    locationType: { type: String, enum: ['SHOP', 'PLANT'], default: 'SHOP' },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
     saleId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Sale', required: true },
     productId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', required: true },
     productName: { type: String, required: true },
@@ -52,4 +54,5 @@ const saleItemSchema = new mongoose_1.Schema({
 }, { timestamps: true, collection: 'saleItems' });
 saleItemSchema.index({ saleId: 1 });
 saleItemSchema.index({ shopId: 1, productId: 1 });
+saleItemSchema.index({ plantId: 1, productId: 1 });
 exports.SaleItem = mongoose_1.default.model('SaleItem', saleItemSchema);

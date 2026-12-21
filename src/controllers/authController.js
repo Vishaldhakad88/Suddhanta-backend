@@ -95,9 +95,17 @@ async function registerCustomer(req, res, next) {
     try {
         const { name, email, phone, password } = req.body;
         const normalizedEmail = email.toLowerCase().trim();
-        const existing = await models_1.User.findOne({ email: normalizedEmail });
-        if (existing) {
+        const normalizedPhone = (0, apiResponse_1.normalizePhone)(phone);
+        const phoneRegex = (0, apiResponse_1.buildPhoneMatchRegex)(phone);
+        const [existingEmail, existingPhoneUser] = await Promise.all([
+            models_1.User.findOne({ email: normalizedEmail }).lean(),
+            models_1.User.findOne({ phone: phoneRegex, isDeleted: false }).lean(),
+        ]);
+        if (existingEmail) {
             return next(new apiResponse_1.AppError('Email is already registered', 409, 'EMAIL_EXISTS'));
+        }
+        if (existingPhoneUser) {
+            return next(new apiResponse_1.AppError(`An account is already registered with mobile number (${normalizedPhone})`, 409, 'PHONE_EXISTS'));
         }
         const org = await models_1.Organization.findOne({ isActive: true }).sort({ createdAt: 1 });
         if (!org) {
@@ -105,26 +113,42 @@ async function registerCustomer(req, res, next) {
         }
         const passwordHash = await bcryptjs_1.default.hash(password, 12);
         const { userId } = await (0, transaction_1.runInTransaction)(async (session) => {
-            const [customer] = await models_1.Customer.create([
-                {
-                    organizationId: org._id,
-                    name: name.trim(),
-                    phone: phone.trim(),
-                    email: normalizedEmail,
-                },
-            ], session ? { session } : undefined);
+            const existingCustomer = await models_1.Customer.findOne({
+                organizationId: org._id,
+                phone: phoneRegex,
+                isActive: { $ne: false },
+            }).session(session || null);
+            if (existingCustomer) {
+                if (existingCustomer.userId || (existingCustomer.email && existingCustomer.email !== normalizedEmail)) {
+                    throw new apiResponse_1.AppError(`Customer "${existingCustomer.name}" is already registered with mobile number (${normalizedPhone})`, 409, 'PHONE_EXISTS');
+                }
+            }
+            const customer = existingCustomer
+                ? existingCustomer
+                : (await models_1.Customer.create([
+                    {
+                        organizationId: org._id,
+                        name: name.trim(),
+                        phone: normalizedPhone,
+                        email: normalizedEmail,
+                    },
+                ], session ? { session } : undefined))[0];
             const [user] = await models_1.User.create([
                 {
                     organizationId: org._id,
                     name: name.trim(),
                     email: normalizedEmail,
-                    phone: phone.trim(),
+                    phone: normalizedPhone,
                     passwordHash,
                     role: constants_1.ROLES.CUSTOMER,
                     customerId: customer._id,
                 },
             ], session ? { session } : undefined);
             customer.userId = user._id;
+            if (!customer.email)
+                customer.email = normalizedEmail;
+            if (!customer.phone)
+                customer.phone = normalizedPhone;
             await customer.save(session ? { session } : undefined);
             return { userId: String(user._id) };
         });

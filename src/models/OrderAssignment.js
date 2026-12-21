@@ -38,7 +38,9 @@ const mongoose_1 = __importStar(require("mongoose"));
 const orderAssignmentSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
     orderId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Order', required: true },
-    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', required: true },
+    locationType: { type: String, enum: ['SHOP', 'PLANT'], default: 'SHOP' },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
     assignedBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', required: true },
     assignedAt: { type: Date, default: Date.now },
     status: {

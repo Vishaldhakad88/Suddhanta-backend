@@ -54,5 +54,5 @@ const expenseSchema = new mongoose_1.Schema({
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'expenses' });
 expenseSchema.index({ organizationId: 1, plantId: 1, shopId: 1, expenseDate: -1 });
-expenseSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
+expenseSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 exports.Expense = mongoose_1.default.model('Expense', expenseSchema);

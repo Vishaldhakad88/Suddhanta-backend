@@ -42,7 +42,11 @@ const orderSchema = new mongoose_1.Schema({
     idempotencyKey: { type: String, default: undefined },
     customerId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Customer', required: true },
     customerUserId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
+    assignedLocationType: { type: String, enum: ['SHOP', 'PLANT'], default: null },
     assignedShopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    assignedPlantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
+    acceptedBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
+    acceptedAt: { type: Date, default: null },
     fulfillmentType: { type: String, enum: ['DELIVERY', 'PICKUP'], required: true },
     deliveryAddressSnapshot: { type: mongoose_1.Schema.Types.Mixed, default: null },
     subtotal: { type: Number, required: true, min: 0 },
@@ -70,7 +74,7 @@ const orderSchema = new mongoose_1.Schema({
     completedAt: { type: Date, default: null },
 }, { timestamps: true, collection: 'orders' });
 orderSchema.index({ organizationId: 1, orderNumber: 1 }, { unique: true });
-orderSchema.index({ organizationId: 1, orderStatus: 1, assignedShopId: 1 });
+orderSchema.index({ organizationId: 1, orderStatus: 1, assignedShopId: 1, assignedPlantId: 1 });
 orderSchema.index({ customerId: 1, createdAt: -1 });
-orderSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
+orderSchema.index({ organizationId: 1, customerId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 exports.Order = mongoose_1.default.model('Order', orderSchema);

@@ -26,17 +26,24 @@ const constants_1 = require("../utils/constants");
 const pdfGenerator_1 = require("../utils/pdfGenerator");
 const transaction_1 = require("../utils/transaction");
 exports.createCustomerSchema = zod_1.z.object({
-    name: zod_1.z.string().min(2),
-    phone: zod_1.z.string().min(8),
+    name: zod_1.z.string().trim().min(2),
+    phone: zod_1.z.string().trim().refine((v) => {
+        const digits = v.replace(/\D/g, '');
+        return digits.length >= 10 && digits.length <= 15;
+    }, 'Enter a valid mobile number (at least 10 digits)'),
     email: zod_1.z.string().email().optional().or(zod_1.z.literal('')).default(''),
     address: zod_1.z.string().optional().default(''),
-    shopId: zod_1.z.string().optional(),
+    locationType: zod_1.z.enum(['SHOP', 'PLANT']).nullable().optional(),
+    shopId: zod_1.z.string().nullable().optional(),
+    plantId: zod_1.z.string().nullable().optional(),
     openingBalance: zod_1.z.coerce.number().min(0).optional().default(0),
     creditLimit: zod_1.z.coerce.number().min(0).optional().default(5000),
     dueDate: zod_1.z.string().nullable().optional().default(null),
 });
 exports.collectPaymentSchema = zod_1.z.object({
-    shopId: zod_1.z.string().optional(),
+    locationType: zod_1.z.enum(['SHOP', 'PLANT']).nullable().optional(),
+    shopId: zod_1.z.string().nullable().optional(),
+    plantId: zod_1.z.string().nullable().optional(),
     idempotencyKey: zod_1.z.string().optional(),
     amount: zod_1.z.coerce.number().positive(),
     paymentMethod: zod_1.z.enum(['CASH', 'UPI']),
@@ -55,19 +62,37 @@ exports.addressSchema = zod_1.z.object({
     pincode: zod_1.z.string().min(4),
     isDefault: zod_1.z.boolean().optional().default(false),
 });
-function resolveShopIdForLedger(req) {
-    if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
-        const sid = (req.body?.shopId || req.query?.shopId || req.params?.shopId);
-        if (!sid)
-            throw new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED');
-        return sid;
+function resolveLedgerLocation(req) {
+    if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+        if (!req.scope.plantId)
+            throw new apiResponse_1.AppError('No plant assigned', 403, 'NO_PLANT_ASSIGNED');
+        return { locationType: 'PLANT', plantId: req.scope.plantId, shopId: null };
     }
-    if (!req.scope.shopId)
-        throw new apiResponse_1.AppError('No shop assigned', 403, 'NO_SHOP_ASSIGNED');
-    return req.scope.shopId;
+    if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+        if (!req.scope.shopId)
+            throw new apiResponse_1.AppError('No shop assigned', 403, 'NO_SHOP_ASSIGNED');
+        return { locationType: 'SHOP', shopId: req.scope.shopId, plantId: null };
+    }
+    const reqLocType = req.body?.locationType || req.query?.locationType;
+    const reqPlantId = req.body?.plantId || req.query?.plantId || req.params?.plantId || null;
+    const reqShopId = req.body?.shopId || req.query?.shopId || req.params?.shopId || null;
+    if (reqLocType === 'PLANT' || (reqPlantId && reqLocType !== 'SHOP')) {
+        if (!reqPlantId)
+            throw new apiResponse_1.AppError('plantId is required', 400, 'PLANT_REQUIRED');
+        return { locationType: 'PLANT', plantId: String(reqPlantId), shopId: null };
+    }
+    if (!reqShopId)
+        throw new apiResponse_1.AppError('shopId or plantId is required', 400, 'LOCATION_REQUIRED');
+    return { locationType: 'SHOP', shopId: String(reqShopId), plantId: null };
 }
-async function assertShopBelongsToOrg(organizationId, shopId) {
-    const shop = await models_1.Shop.findOne({ _id: shopId, organizationId, isDeleted: false }).select('_id').lean();
+async function assertLocationBelongsToOrg(organizationId, loc) {
+    if (loc.locationType === 'PLANT') {
+        const plant = await models_1.Plant.findOne({ _id: loc.plantId, organizationId, isDeleted: false }).select('_id').lean();
+        if (!plant)
+            throw new apiResponse_1.AppError('Plant not found for this organization', 404, 'PLANT_NOT_FOUND');
+        return;
+    }
+    const shop = await models_1.Shop.findOne({ _id: loc.shopId, organizationId, isDeleted: false }).select('_id').lean();
     if (!shop) {
         throw new apiResponse_1.AppError('Shop not found for this organization', 404, 'SHOP_NOT_FOUND');
     }
@@ -76,11 +101,21 @@ async function listCustomers(req, res, next) {
     try {
         const { page, limit, skip } = (0, apiResponse_1.parsePagination)(req.query);
         const filter = { organizationId: req.scope.organizationId, isActive: { $ne: false } };
-        if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+        const isPlantRole = req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF;
+        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
+        const plantId = isPlantRole ? req.scope.plantId : (req.query.plantId || null);
+        const shopId = isShopRole ? req.scope.shopId : (req.query.shopId || null);
+        if (isPlantRole) {
+            filter['plantAccounts.plantId'] = req.scope.plantId;
+        }
+        else if (isShopRole) {
             filter['shopAccounts.shopId'] = req.scope.shopId;
         }
-        else if (req.query.shopId) {
-            filter['shopAccounts.shopId'] = req.query.shopId;
+        else if (plantId) {
+            filter['plantAccounts.plantId'] = plantId;
+        }
+        else if (shopId) {
+            filter['shopAccounts.shopId'] = shopId;
         }
         if (req.query.search) {
             const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search)), 'i');
@@ -90,19 +125,22 @@ async function listCustomers(req, res, next) {
             models_1.Customer.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
             models_1.Customer.countDocuments(filter),
         ]);
-        const shopId = req.scope.shopId || req.query.shopId || null;
-        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
         const enriched = customers.map((c) => {
-            const shopAcc = shopId
-                ? c.shopAccounts?.find((a) => String(a.shopId) === String(shopId))
+            const plantAcc = plantId
+                ? (c.plantAccounts || []).find((a) => String(a.plantId) === String(plantId))
                 : null;
-            const totalOutstanding = shopId
-                ? (shopAcc ? shopAcc.currentOutstanding : 0)
-                : (c.shopAccounts || []).reduce((s, a) => s + a.currentOutstanding, 0);
+            const shopAcc = !plantId && shopId
+                ? (c.shopAccounts || []).find((a) => String(a.shopId) === String(shopId))
+                : null;
+            const activeAcc = plantAcc || shopAcc;
+            const totalOutstanding = (plantId || shopId)
+                ? (activeAcc ? activeAcc.currentOutstanding : 0)
+                : [...(c.shopAccounts || []), ...(c.plantAccounts || [])].reduce((s, a) => s + a.currentOutstanding, 0);
             return {
                 ...c,
-                ...(isShopRole ? { shopAccounts: shopAcc ? [shopAcc] : [] } : {}),
-                shopAccount: shopAcc || null,
+                ...(isShopRole ? { shopAccounts: shopAcc ? [shopAcc] : [], plantAccounts: [] } : {}),
+                ...(isPlantRole ? { plantAccounts: plantAcc ? [plantAcc] : [], shopAccounts: [] } : {}),
+                shopAccount: activeAcc || null,
                 outstandingBalance: totalOutstanding,
                 dueBalance: Number(Math.max(0, totalOutstanding).toFixed(2)),
                 advanceBalance: Number(Math.max(0, -totalOutstanding).toFixed(2)),
@@ -121,38 +159,133 @@ async function listCustomers(req, res, next) {
 }
 async function createShopCustomer(req, res, next) {
     try {
-        const shopId = resolveShopIdForLedger(req);
+        const loc = resolveLedgerLocation(req);
+        const isPlant = loc.locationType === 'PLANT';
         if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
-            await assertShopBelongsToOrg(req.scope.organizationId, shopId);
+            await assertLocationBelongsToOrg(req.scope.organizationId, loc);
         }
         const { name, phone, email, address, openingBalance, creditLimit, dueDate } = req.body;
-        const customer = await (0, transaction_1.runInTransaction)(async (session) => {
-            const [created] = await models_1.Customer.create([
-                {
-                    organizationId: req.scope.organizationId,
-                    createdByShopId: shopId,
-                    name: name.trim(),
-                    phone: phone.trim(),
-                    email: email.trim(),
-                    address: address.trim(),
-                    shopAccounts: [
-                        {
-                            shopId: new mongoose_1.default.Types.ObjectId(shopId),
+        const normalizedPhone = (0, apiResponse_1.normalizePhone)(phone);
+        const phoneRegex = (0, apiResponse_1.buildPhoneMatchRegex)(phone);
+        const customerResult = await (0, transaction_1.runInTransaction)(async (session) => {
+            const existing = await models_1.Customer.findOne({
+                organizationId: req.scope.organizationId,
+                phone: phoneRegex,
+            }).session(session || null);
+            const locLabel = isPlant ? 'plant' : 'shop';
+            if (existing) {
+                if (!Array.isArray(existing.plantAccounts))
+                    existing.plantAccounts = [];
+                if (!Array.isArray(existing.shopAccounts))
+                    existing.shopAccounts = [];
+                const accArr = isPlant ? existing.plantAccounts : existing.shopAccounts;
+                const existingAccIdx = accArr.findIndex((a) => String(isPlant ? a.plantId : a.shopId) === String(isPlant ? loc.plantId : loc.shopId));
+                if (existing.isActive !== false) {
+                    if (existingAccIdx !== -1) {
+                        throw new apiResponse_1.AppError(`Customer "${existing.name}" is already added to this ${locLabel} with mobile number (${normalizedPhone}).`, 409, 'DUPLICATE_CUSTOMER_PHONE');
+                    }
+                    if (!existing.userId) {
+                        throw new apiResponse_1.AppError(`Customer "${existing.name}" is already registered with mobile number (${normalizedPhone}).`, 409, 'DUPLICATE_CUSTOMER_PHONE');
+                    }
+                    accArr.push({
+                        ...(isPlant ? { plantId: new mongoose_1.default.Types.ObjectId(loc.plantId) } : { shopId: new mongoose_1.default.Types.ObjectId(loc.shopId) }),
+                        openingBalance: openingBalance || 0,
+                        currentOutstanding: 0,
+                        creditLimit: creditLimit ?? 5000,
+                        dueDate: dueDate ? new Date(dueDate) : null,
+                        lastPaymentDate: null,
+                    });
+                    if (!existing.address && address.trim())
+                        existing.address = address.trim();
+                    await existing.save(session ? { session } : undefined);
+                }
+                else {
+                    existing.isActive = true;
+                    existing.name = name.trim();
+                    existing.phone = normalizedPhone;
+                    if (email.trim())
+                        existing.email = email.trim();
+                    if (address.trim())
+                        existing.address = address.trim();
+                    if (existingAccIdx === -1) {
+                        accArr.push({
+                            ...(isPlant ? { plantId: new mongoose_1.default.Types.ObjectId(loc.plantId) } : { shopId: new mongoose_1.default.Types.ObjectId(loc.shopId) }),
                             openingBalance: openingBalance || 0,
                             currentOutstanding: 0,
                             creditLimit: creditLimit ?? 5000,
                             dueDate: dueDate ? new Date(dueDate) : null,
                             lastPaymentDate: null,
-                        },
-                    ],
+                        });
+                    }
+                    else {
+                        accArr[existingAccIdx].openingBalance = openingBalance || 0;
+                        accArr[existingAccIdx].creditLimit = creditLimit ?? 5000;
+                        accArr[existingAccIdx].dueDate = dueDate ? new Date(dueDate) : null;
+                    }
+                    await existing.save(session ? { session } : undefined);
+                }
+                if (openingBalance > 0) {
+                    await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        shopId: loc.shopId,
+                        plantId: loc.plantId,
+                        customerId: String(existing._id),
+                        idempotencyKey: `OPENING:${loc.locationType}:${loc.plantId || loc.shopId}:${existing._id}:${Date.now()}`,
+                        entryType: 'OPENING',
+                        referenceType: 'OPENING_BALANCE',
+                        debitAmount: openingBalance,
+                        note: 'Opening Balance',
+                        createdBy: req.user.id,
+                    }, session);
+                }
+                const linked = await models_1.Customer.findById(existing._id).session(session || null);
+                return { customer: linked, linkedExisting: true };
+            }
+            const [created] = await models_1.Customer.create([
+                {
+                    organizationId: req.scope.organizationId,
+                    createdByShopId: loc.shopId,
+                    createdByPlantId: loc.plantId,
+                    name: name.trim(),
+                    phone: normalizedPhone,
+                    email: email.trim(),
+                    address: address.trim(),
+                    shopAccounts: isPlant
+                        ? []
+                        : [
+                            {
+                                shopId: new mongoose_1.default.Types.ObjectId(loc.shopId),
+                                openingBalance: openingBalance || 0,
+                                currentOutstanding: 0,
+                                creditLimit: creditLimit ?? 5000,
+                                dueDate: dueDate ? new Date(dueDate) : null,
+                                lastPaymentDate: null,
+                            },
+                        ],
+                    plantAccounts: isPlant
+                        ? [
+                            {
+                                plantId: new mongoose_1.default.Types.ObjectId(loc.plantId),
+                                openingBalance: openingBalance || 0,
+                                currentOutstanding: 0,
+                                creditLimit: creditLimit ?? 5000,
+                                dueDate: dueDate ? new Date(dueDate) : null,
+                                lastPaymentDate: null,
+                            },
+                        ]
+                        : [],
                     createdBy: req.user.id,
                 },
             ], session ? { session } : undefined);
             if (openingBalance > 0) {
                 await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
                     organizationId: req.scope.organizationId,
-                    shopId,
+                    locationType: loc.locationType,
+                    shopId: loc.shopId,
+                    plantId: loc.plantId,
                     customerId: String(created._id),
+                    idempotencyKey: `OPENING:${loc.locationType}:${loc.plantId || loc.shopId}:${created._id}`,
                     entryType: 'OPENING',
                     referenceType: 'OPENING_BALANCE',
                     debitAmount: openingBalance,
@@ -160,33 +293,40 @@ async function createShopCustomer(req, res, next) {
                     createdBy: req.user.id,
                 }, session);
             }
-            return models_1.Customer.findById(created._id).session(session || null);
+            const doc = await models_1.Customer.findById(created._id).session(session || null);
+            return { customer: doc, linkedExisting: false };
         });
-        return (0, apiResponse_1.sendSuccess)(res, customer, 'Customer created', 201);
+        return (0, apiResponse_1.sendSuccess)(res, customerResult.customer, customerResult.linkedExisting ? `Existing customer linked to ${isPlant ? 'plant' : 'shop'} ledger` : 'Customer created', 201);
     }
     catch (err) {
         next(err);
     }
 }
-async function findScopedCustomer(organizationId, customerId, req, shopId) {
+async function findScopedCustomer(organizationId, customerId, req, loc) {
     const query = {
         _id: customerId,
         organizationId,
         isActive: { $ne: false },
     };
     if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
-        query['shopAccounts.shopId'] = shopId;
+        query['shopAccounts.shopId'] = loc.shopId;
+    }
+    else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+        query['plantAccounts.plantId'] = loc.plantId;
     }
     return models_1.Customer.findOne(query).lean();
 }
 async function getCustomerLedger(req, res, next) {
     try {
-        const shopId = resolveShopIdForLedger(req);
-        const customer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        const loc = resolveLedgerLocation(req);
+        const isPlant = loc.locationType === 'PLANT';
+        const customer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, loc);
         if (!customer)
             return next(new apiResponse_1.AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND'));
-        const shopAccount = customer.shopAccounts?.find((a) => String(a.shopId) === String(shopId)) || {
-            shopId,
+        const shopAccount = (isPlant
+            ? (customer.plantAccounts || []).find((a) => String(a.plantId) === String(loc.plantId))
+            : (customer.shopAccounts || []).find((a) => String(a.shopId) === String(loc.shopId))) || {
+            ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
             openingBalance: 0,
             currentOutstanding: 0,
             creditLimit: 5000,
@@ -194,11 +334,13 @@ async function getCustomerLedger(req, res, next) {
             lastPaymentDate: null,
         };
         const safeCustomer = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF
-            ? { ...customer, shopAccounts: customer.shopAccounts?.filter((a) => String(a.shopId) === String(shopId)) || [] }
-            : customer;
+            ? { ...customer, shopAccounts: (customer.shopAccounts || []).filter((a) => String(a.shopId) === String(loc.shopId)), plantAccounts: [] }
+            : req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF
+                ? { ...customer, plantAccounts: (customer.plantAccounts || []).filter((a) => String(a.plantId) === String(loc.plantId)), shopAccounts: [] }
+                : customer;
         const entries = await models_1.CustomerLedger.find({
             organizationId: req.scope.organizationId,
-            shopId,
+            ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
             customerId: customer._id,
         })
             .sort({ createdAt: -1 })
@@ -238,33 +380,42 @@ async function getCustomerLedger(req, res, next) {
 }
 async function collectCustomerPayment(req, res, next) {
     try {
-        const shopId = resolveShopIdForLedger(req);
+        const loc = resolveLedgerLocation(req);
+        const isPlant = loc.locationType === 'PLANT';
         if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
-            await assertShopBelongsToOrg(req.scope.organizationId, shopId);
+            await assertLocationBelongsToOrg(req.scope.organizationId, loc);
         }
-        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, loc);
         if (!scopedCustomer)
-            return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
+            return next(new apiResponse_1.AppError(`Customer not found for this ${isPlant ? 'plant' : 'shop'}`, 404, 'CUSTOMER_NOT_FOUND'));
         const { amount, paymentMethod, paymentType, note, idempotencyKey } = req.body;
+        const locId = isPlant ? loc.plantId : loc.shopId;
+        const resolvedIdempKey = idempotencyKey
+            ? (isPlant && !String(idempotencyKey).startsWith('PLANT:') ? `PLANT:${loc.plantId}:${idempotencyKey}` : idempotencyKey)
+            : undefined;
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
-            if (idempotencyKey) {
-                const existing = await models_1.CustomerLedger.findOne({ shopId, idempotencyKey }).session(session || null);
+            if (resolvedIdempKey) {
+                const existing = await models_1.CustomerLedger.findOne({ ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }), idempotencyKey: resolvedIdempKey }).session(session || null);
                 if (existing)
                     return { ledger: existing, duplicatePrevented: true };
             }
             const freshCustomer = await models_1.Customer.findById(req.params.id).session(session || null).lean();
-            const shopAcc = freshCustomer?.shopAccounts?.find((a) => String(a.shopId) === String(shopId));
-            const outstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
+            const locAcc = isPlant
+                ? freshCustomer?.plantAccounts?.find((a) => String(a.plantId) === String(loc.plantId))
+                : freshCustomer?.shopAccounts?.find((a) => String(a.shopId) === String(loc.shopId));
+            const outstanding = Number((locAcc?.currentOutstanding || 0).toFixed(2));
             const isAdvanceDeposit = paymentType === 'ADVANCE' || outstanding <= 0 || amount > outstanding + 0.01;
             const resolvedNote = (note || '').trim() ||
                 (isAdvanceDeposit
                     ? `Advance / Pre-payment (${paymentMethod})`
-                    : `Udhar payment received (${paymentMethod})`);
+                    : `Credit payment received (${paymentMethod})`);
             const ledger = await (0, customerLedgerService_1.recordCustomerLedgerEntry)({
                 organizationId: req.scope.organizationId,
-                shopId,
+                locationType: loc.locationType,
+                shopId: loc.shopId,
+                plantId: loc.plantId,
                 customerId: String(req.params.id),
-                idempotencyKey,
+                idempotencyKey: resolvedIdempKey,
                 entryType: 'PAYMENT',
                 referenceType: 'CUSTOMER_PAYMENT',
                 creditAmount: amount,
@@ -276,11 +427,12 @@ async function collectCustomerPayment(req, res, next) {
             await models_1.Payment.create([
                 {
                     organizationId: req.scope.organizationId,
-                    locationType: 'SHOP',
-                    shopId,
+                    locationType: loc.locationType,
+                    shopId: loc.shopId,
+                    plantId: loc.plantId,
                     referenceType: 'CUSTOMER_LEDGER',
                     referenceId: ledger._id,
-                    idempotencyKey: idempotencyKey ? `PAY:${shopId}:${idempotencyKey}` : undefined,
+                    idempotencyKey: resolvedIdempKey ? `PAY:${locId}:${resolvedIdempKey}` : undefined,
                     customerId: req.params.id,
                     paymentMethod,
                     direction: 'IN',
@@ -294,10 +446,11 @@ async function collectCustomerPayment(req, res, next) {
             ], session ? { session } : undefined);
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: req.scope.organizationId,
-                locationType: 'SHOP',
-                shopId,
+                locationType: loc.locationType,
+                shopId: loc.shopId,
+                plantId: loc.plantId,
                 accountType: galaType,
-                idempotencyKey: idempotencyKey ? `GALA:${shopId}:${idempotencyKey}` : undefined,
+                idempotencyKey: resolvedIdempKey ? `GALA:${locId}:${resolvedIdempKey}` : undefined,
                 transactionType: 'CUSTOMER_PAYMENT_IN',
                 direction: 'IN',
                 amount,
@@ -316,19 +469,24 @@ async function collectCustomerPayment(req, res, next) {
 }
 async function downloadLedgerPdf(req, res, next) {
     try {
-        const shopId = resolveShopIdForLedger(req);
-        const [customer, shop, entries] = await Promise.all([
-            findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId),
-            models_1.Shop.findById(shopId).lean(),
-            models_1.CustomerLedger.find({ organizationId: req.scope.organizationId, shopId, customerId: req.params.id }).sort({
-                createdAt: 1,
-            }),
+        const loc = resolveLedgerLocation(req);
+        const isPlant = loc.locationType === 'PLANT';
+        const [customer, locDoc, entries] = await Promise.all([
+            findScopedCustomer(req.scope.organizationId, req.params.id, req, loc),
+            isPlant ? models_1.Plant.findById(loc.plantId).lean() : models_1.Shop.findById(loc.shopId).lean(),
+            models_1.CustomerLedger.find({
+                organizationId: req.scope.organizationId,
+                ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
+                customerId: req.params.id,
+            }).sort({ createdAt: 1 }),
         ]);
         if (!customer)
             return next(new apiResponse_1.AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND'));
-        const acc = customer.shopAccounts?.find((a) => String(a.shopId) === String(shopId));
+        const acc = isPlant
+            ? (customer.plantAccounts || []).find((a) => String(a.plantId) === String(loc.plantId))
+            : (customer.shopAccounts || []).find((a) => String(a.shopId) === String(loc.shopId));
         const pdf = await (0, pdfGenerator_1.buildLedgerStatementPdfBuffer)({
-            shopName: shop?.name || 'Suddhanta Dairy Shop',
+            shopName: locDoc?.name || (isPlant ? 'Suddhanta Dairy Plant' : 'Suddhanta Dairy Shop'),
             customerName: customer.name,
             customerPhone: customer.phone,
             outstanding: acc?.currentOutstanding || 0,
@@ -344,29 +502,31 @@ async function downloadLedgerPdf(req, res, next) {
 }
 async function deleteCustomerLedgerEntry(req, res, next) {
     try {
-        const shopId = resolveShopIdForLedger(req);
-        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        const loc = resolveLedgerLocation(req);
+        const isPlant = loc.locationType === 'PLANT';
+        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, loc);
         if (!scopedCustomer)
-            return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
+            return next(new apiResponse_1.AppError(`Customer not found for this ${isPlant ? 'plant' : 'shop'}`, 404, 'CUSTOMER_NOT_FOUND'));
         const result = await (0, transaction_1.runInTransaction)(async (session) => {
             const entry = await models_1.CustomerLedger.findOne({
                 _id: req.params.entryId,
                 organizationId: req.scope.organizationId,
-                shopId,
+                ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
                 customerId: req.params.id,
             }).session(session || null);
             if (!entry) {
                 throw new apiResponse_1.AppError('Ledger entry not found', 404, 'LEDGER_ENTRY_NOT_FOUND');
             }
             if (entry.entryType === 'SALE_CREDIT' || entry.entryType === 'RETURN_CREDIT') {
-                throw new apiResponse_1.AppError('POS bill ki entry yahan se delete nahi hogi. Counter Sales se bill Cancel/Return karein taki stock aur hisaab dono sahi reverse hon.', 400, 'SALE_ENTRY_PROTECTED');
+                throw new apiResponse_1.AppError('POS invoice entries cannot be deleted here. Please cancel or return the bill from Counter Sales so stock and accounts reverse properly.', 400, 'SALE_ENTRY_PROTECTED');
             }
             if (entry.entryType === 'PAYMENT' && entry.creditAmount > 0) {
                 const galaType = entry.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
                 await (0, galaService_1.recordGalaTransaction)({
                     organizationId: req.scope.organizationId,
-                    locationType: 'SHOP',
-                    shopId,
+                    locationType: loc.locationType,
+                    shopId: loc.shopId,
+                    plantId: loc.plantId,
                     accountType: galaType,
                     idempotencyKey: `REVERSAL:LEDGER_ENTRY:${entry._id}`,
                     transactionType: 'REVERSAL',
@@ -380,10 +540,9 @@ async function deleteCustomerLedgerEntry(req, res, next) {
                 await models_1.Payment.updateMany({ organizationId: req.scope.organizationId, referenceType: 'CUSTOMER_LEDGER', referenceId: entry._id, status: 'COMPLETED' }, { $set: { status: 'REFUNDED' } }, session ? { session } : undefined);
             }
             await models_1.CustomerLedger.deleteOne({ _id: entry._id }, session ? { session } : undefined);
-            // Recalculate chronological running balance for remaining entries at this shop
             const remaining = await models_1.CustomerLedger.find({
                 organizationId: req.scope.organizationId,
-                shopId,
+                ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
                 customerId: req.params.id,
             })
                 .sort({ createdAt: 1, _id: 1 })
@@ -398,11 +557,12 @@ async function deleteCustomerLedgerEntry(req, res, next) {
             }
             const customerDoc = await models_1.Customer.findById(req.params.id).session(session || null);
             if (customerDoc) {
-                const idx = customerDoc.shopAccounts.findIndex((a) => String(a.shopId) === String(shopId));
+                const accList = isPlant ? customerDoc.plantAccounts : customerDoc.shopAccounts;
+                const idx = (accList || []).findIndex((a) => String(isPlant ? a.plantId : a.shopId) === String(isPlant ? loc.plantId : loc.shopId));
                 if (idx !== -1) {
-                    customerDoc.shopAccounts[idx].currentOutstanding = running;
+                    accList[idx].currentOutstanding = running;
                     if (entry.entryType === 'OPENING') {
-                        customerDoc.shopAccounts[idx].openingBalance = 0;
+                        accList[idx].openingBalance = 0;
                     }
                     await customerDoc.save(session ? { session } : undefined);
                 }
@@ -411,7 +571,8 @@ async function deleteCustomerLedgerEntry(req, res, next) {
                 organizationId: req.scope.organizationId,
                 actorUserId: req.user.id,
                 actorRole: req.user.role,
-                shopId,
+                shopId: loc.shopId,
+                plantId: loc.plantId,
                 action: 'DELETE_CUSTOMER_LEDGER_ENTRY',
                 entityType: 'CustomerLedger',
                 entityId: String(entry._id),
@@ -434,10 +595,11 @@ async function deleteCustomerLedgerEntry(req, res, next) {
 }
 async function deleteShopCustomer(req, res, next) {
     try {
-        const shopId = resolveShopIdForLedger(req);
-        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, shopId);
+        const loc = resolveLedgerLocation(req);
+        const isPlant = loc.locationType === 'PLANT';
+        const scopedCustomer = await findScopedCustomer(req.scope.organizationId, req.params.id, req, loc);
         if (!scopedCustomer)
-            return next(new apiResponse_1.AppError('Customer not found for this shop', 404, 'CUSTOMER_NOT_FOUND'));
+            return next(new apiResponse_1.AppError(`Customer not found for this ${isPlant ? 'plant' : 'shop'}`, 404, 'CUSTOMER_NOT_FOUND'));
         await (0, transaction_1.runInTransaction)(async (session) => {
             const customerDoc = await models_1.Customer.findOne({
                 _id: req.params.id,
@@ -446,31 +608,47 @@ async function deleteShopCustomer(req, res, next) {
             if (!customerDoc) {
                 throw new apiResponse_1.AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND');
             }
-            const shopAcc = customerDoc.shopAccounts.find((a) => String(a.shopId) === String(shopId));
-            const outstanding = Number((shopAcc?.currentOutstanding || 0).toFixed(2));
+            const locAcc = isPlant
+                ? (customerDoc.plantAccounts || []).find((a) => String(a.plantId) === String(loc.plantId))
+                : (customerDoc.shopAccounts || []).find((a) => String(a.shopId) === String(loc.shopId));
+            const outstanding = Number((locAcc?.currentOutstanding || 0).toFixed(2));
             if (Math.abs(outstanding) > 0.01) {
                 const label = outstanding < 0
                     ? `Advance ₹${Math.abs(outstanding)}`
-                    : `Udhar ₹${outstanding}`;
-                throw new apiResponse_1.AppError(`Is customer ka abhi ${label} balance hai. Pehle View Ledger me jakar entry delete karein ya balance ₹0 clear karein.`, 400, 'NON_ZERO_BALANCE');
+                    : `Due ₹${outstanding}`;
+                throw new apiResponse_1.AppError(`This customer still has a ${label} balance. Please clear or delete the ledger entries to bring the balance to ₹0 first.`, 400, 'NON_ZERO_BALANCE');
             }
             const [hasSales, hasOrders] = await Promise.all([
-                models_1.Sale.exists({ organizationId: req.scope.organizationId, shopId, customerId: customerDoc._id }).session(session || null),
-                models_1.Order.exists({ organizationId: req.scope.organizationId, assignedShopId: shopId, customerId: customerDoc._id }).session(session || null),
+                models_1.Sale.exists({
+                    organizationId: req.scope.organizationId,
+                    ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
+                    customerId: customerDoc._id,
+                }).session(session || null),
+                models_1.Order.exists({
+                    organizationId: req.scope.organizationId,
+                    ...(isPlant ? { assignedPlantId: loc.plantId } : { assignedShopId: loc.shopId }),
+                    customerId: customerDoc._id,
+                }).session(session || null),
             ]);
-            customerDoc.shopAccounts = customerDoc.shopAccounts.filter((a) => String(a.shopId) !== String(shopId));
+            if (isPlant) {
+                customerDoc.plantAccounts = (customerDoc.plantAccounts || []).filter((a) => String(a.plantId) !== String(loc.plantId));
+            }
+            else {
+                customerDoc.shopAccounts = (customerDoc.shopAccounts || []).filter((a) => String(a.shopId) !== String(loc.shopId));
+            }
             if (!hasSales && !hasOrders) {
                 await models_1.CustomerLedger.deleteMany({
                     organizationId: req.scope.organizationId,
-                    shopId,
+                    ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
                     customerId: customerDoc._id,
                 }, session ? { session } : undefined);
             }
-            if (!customerDoc.userId && customerDoc.shopAccounts.length === 0 && !hasSales && !hasOrders) {
+            const totalRemainingAccounts = (customerDoc.shopAccounts || []).length + (customerDoc.plantAccounts || []).length;
+            if (!customerDoc.userId && totalRemainingAccounts === 0 && !hasSales && !hasOrders) {
                 await models_1.Customer.deleteOne({ _id: customerDoc._id }, session ? { session } : undefined);
             }
             else {
-                if (!customerDoc.userId && customerDoc.shopAccounts.length === 0) {
+                if (!customerDoc.userId && totalRemainingAccounts === 0) {
                     customerDoc.isActive = false;
                 }
                 await customerDoc.save(session ? { session } : undefined);
@@ -479,14 +657,15 @@ async function deleteShopCustomer(req, res, next) {
                 organizationId: req.scope.organizationId,
                 actorUserId: req.user.id,
                 actorRole: req.user.role,
-                shopId,
+                shopId: loc.shopId,
+                plantId: loc.plantId,
                 action: 'DELETE_CUSTOMER_LEDGER',
                 entityType: 'Customer',
                 entityId: String(customerDoc._id),
                 beforeData: { name: customerDoc.name, phone: customerDoc.phone },
             }, session);
         });
-        return (0, apiResponse_1.sendSuccess)(res, null, 'Customer removed from shop ledger');
+        return (0, apiResponse_1.sendSuccess)(res, null, `Customer removed from ${isPlant ? 'plant' : 'shop'} ledger`);
     }
     catch (err) {
         next(err);

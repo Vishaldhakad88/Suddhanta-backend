@@ -25,6 +25,48 @@ const transaction_1 = require("../utils/transaction");
 const auditService_1 = require("./auditService");
 const galaService_1 = require("./galaService");
 const inventoryService_1 = require("./inventoryService");
+function resolveOrderOwner(order) {
+    if (order?.assignedPlantId) {
+        return {
+            locationType: 'PLANT',
+            plantId: String(order.assignedPlantId._id || order.assignedPlantId),
+            shopId: null,
+        };
+    }
+    if (order?.assignedShopId) {
+        return {
+            locationType: 'SHOP',
+            plantId: null,
+            shopId: String(order.assignedShopId._id || order.assignedShopId),
+        };
+    }
+    return null;
+}
+function buildOwnerOrderFilter(params) {
+    if (params.locationType === 'PLANT' || params.plantId) {
+        return {
+            _id: params.orderId,
+            organizationId: params.organizationId,
+            assignedPlantId: params.plantId,
+        };
+    }
+    return {
+        _id: params.orderId,
+        organizationId: params.organizationId,
+        assignedShopId: params.shopId,
+    };
+}
+async function broadcastOrderEvent(organizationId, event, payload) {
+    const [activeShops, activePlants] = await Promise.all([
+        models_1.Shop.find({ organizationId, isActive: true, isDeleted: false }).select('_id').lean(),
+        models_1.Plant.find({ organizationId, isActive: true, isDeleted: false }).select('_id').lean(),
+    ]);
+    (0, socket_1.emitToAdmins)(organizationId, event, payload);
+    for (const s of activeShops)
+        (0, socket_1.emitToShop)(String(s._id), event, payload);
+    for (const p of activePlants)
+        (0, socket_1.emitToPlant)(String(p._id), event, payload);
+}
 async function placeOnlineOrder(params) {
     if (!params.items.length) {
         throw new apiResponse_1.AppError('Cart is empty', 400, 'EMPTY_CART');
@@ -148,7 +190,7 @@ async function placeOnlineOrder(params) {
                 toStatus: constants_1.ORDER_STATUS.PLACED,
                 changedBy: params.userId,
                 role: constants_1.ROLES.CUSTOMER,
-                note: 'Order placed online and queued for Super Admin shop assignment',
+                note: 'Order placed online — visible to Admin, Plants & Shops for acceptance',
             },
         ], session ? { session } : undefined);
         let upiDetails = null;
@@ -162,7 +204,7 @@ async function placeOnlineOrder(params) {
                 transactionNote: `Order ${orderNumber}`,
             });
         }
-        (0, socket_1.emitToAdmins)(params.organizationId, 'order:new_unassigned', {
+        await broadcastOrderEvent(params.organizationId, 'order:new_unassigned', {
             orderId: order._id,
             orderNumber,
             totalAmount,
@@ -171,12 +213,36 @@ async function placeOnlineOrder(params) {
         await (0, auditService_1.createNotification)({
             organizationId: params.organizationId,
             targetRole: constants_1.ROLES.SUPER_ADMIN,
-            title: 'New Unassigned Online Order',
-            message: `Order ${orderNumber} (₹${totalAmount}) needs manual Shop assignment.`,
+            title: 'New Online Order Placed',
+            message: `Order ${orderNumber} (₹${totalAmount}) received and sent to Plants & Shops.`,
             type: 'ORDER',
             referenceType: 'ORDER',
             referenceId: String(order._id),
         });
+        const [activeShopsForNotif, activePlantsForNotif] = await Promise.all([
+            models_1.Shop.find({ organizationId: params.organizationId, isActive: true, isDeleted: false }).select('_id').lean(),
+            models_1.Plant.find({ organizationId: params.organizationId, isActive: true, isDeleted: false }).select('_id').lean(),
+        ]);
+        await Promise.all([
+            ...activeShopsForNotif.map((s) => (0, auditService_1.createNotification)({
+                organizationId: params.organizationId,
+                shopId: String(s._id),
+                title: 'New Online Order Available',
+                message: `New order ${orderNumber} (₹${totalAmount}) received — accept now to fulfill!`,
+                type: 'ORDER',
+                referenceType: 'ORDER',
+                referenceId: String(order._id),
+            })),
+            ...activePlantsForNotif.map((p) => (0, auditService_1.createNotification)({
+                organizationId: params.organizationId,
+                plantId: String(p._id),
+                title: 'New Online Order Available',
+                message: `New order ${orderNumber} (₹${totalAmount}) received — accept now to fulfill!`,
+                type: 'ORDER',
+                referenceType: 'ORDER',
+                referenceId: String(order._id),
+            })),
+        ]);
         return { order, items: savedItems, upiDetails, duplicatePrevented: false };
     });
 }
@@ -193,32 +259,37 @@ async function assignOrderToShop(params) {
             order.orderStatus !== constants_1.ORDER_STATUS.ASSIGNED) {
             throw new apiResponse_1.AppError(`Cannot assign order in status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
         }
-        if (order.assignedShopId &&
-            String(order.assignedShopId) !== String(params.shopId) &&
+        const assignType = params.locationType === 'PLANT' || params.plantId ? 'PLANT' : 'SHOP';
+        const targetLocId = assignType === 'PLANT' ? params.plantId : params.shopId;
+        if (!targetLocId)
+            throw new apiResponse_1.AppError('Shop or Plant selection is required', 400, 'LOCATION_REQUIRED');
+        const currentOwner = resolveOrderOwner(order);
+        if (currentOwner &&
+            ((currentOwner.locationType === 'SHOP' ? currentOwner.shopId : currentOwner.plantId) !== String(targetLocId) ||
+                currentOwner.locationType !== assignType) &&
             [constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
-            throw new apiResponse_1.AppError('Cannot reassign an order whose payment is already verified/paid at another shop', 400, 'PAYMENT_ALREADY_SETTLED');
+            throw new apiResponse_1.AppError('Cannot reassign an order whose payment is already verified/paid at another location', 400, 'PAYMENT_ALREADY_SETTLED');
         }
-        const shop = await models_1.Shop.findOne({
-            _id: params.shopId,
-            organizationId: params.organizationId,
-            isActive: true,
-            isDeleted: false,
-        }).session(session || null);
-        if (!shop)
-            throw new apiResponse_1.AppError('Selected shop not found or inactive', 404, 'SHOP_NOT_FOUND');
-        // Mark previous pending assignments as REASSIGNED
+        const targetDoc = assignType === 'PLANT'
+            ? await models_1.Plant.findOne({ _id: targetLocId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null)
+            : await models_1.Shop.findOne({ _id: targetLocId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null);
+        if (!targetDoc)
+            throw new apiResponse_1.AppError(`Selected ${assignType.toLowerCase()} not found or inactive`, 404, 'LOCATION_NOT_FOUND');
         await models_1.OrderAssignment.updateMany({ orderId: order._id, status: 'PENDING_ACCEPTANCE' }, { $set: { status: 'REASSIGNED' } }, session ? { session } : undefined);
         const prevStatus = order.orderStatus;
-        order.assignedShopId = shop._id;
+        order.assignedLocationType = assignType;
+        order.assignedShopId = assignType === 'SHOP' ? targetDoc._id : null;
+        order.assignedPlantId = assignType === 'PLANT' ? targetDoc._id : null;
         order.orderStatus = constants_1.ORDER_STATUS.ASSIGNED;
         await order.save(session ? { session } : undefined);
-        // Backfill shopId on any UPI payment verifications submitted before shop assignment
-        await models_1.PaymentVerification.updateMany({ orderId: order._id }, { $set: { shopId: shop._id } }, session ? { session } : undefined);
+        await models_1.PaymentVerification.updateMany({ orderId: order._id }, { $set: { locationType: assignType, shopId: assignType === 'SHOP' ? targetDoc._id : null, plantId: assignType === 'PLANT' ? targetDoc._id : null } }, session ? { session } : undefined);
         const [assignment] = await models_1.OrderAssignment.create([
             {
                 organizationId: params.organizationId,
                 orderId: order._id,
-                shopId: shop._id,
+                locationType: assignType,
+                shopId: assignType === 'SHOP' ? targetDoc._id : null,
+                plantId: assignType === 'PLANT' ? targetDoc._id : null,
                 assignedBy: params.adminUserId,
                 assignedAt: new Date(),
                 status: 'PENDING_ACCEPTANCE',
@@ -232,106 +303,195 @@ async function assignOrderToShop(params) {
                 toStatus: constants_1.ORDER_STATUS.ASSIGNED,
                 changedBy: params.adminUserId,
                 role: params.adminRole,
-                note: `Manually assigned to Shop ${shop.name}`,
+                note: `Manually assigned to ${assignType === 'PLANT' ? 'Plant' : 'Shop'} ${targetDoc.name}`,
             },
         ], session ? { session } : undefined);
         await (0, auditService_1.recordAuditLog)({
             organizationId: params.organizationId,
             actorUserId: params.adminUserId,
             actorRole: params.adminRole,
-            shopId: String(shop._id),
+            shopId: assignType === 'SHOP' ? String(targetDoc._id) : null,
+            plantId: assignType === 'PLANT' ? String(targetDoc._id) : null,
             action: 'ASSIGN_ONLINE_ORDER',
             entityType: 'Order',
             entityId: String(order._id),
-            afterData: { orderNumber: order.orderNumber, shopId: shop._id, shopName: shop.name },
+            afterData: { orderNumber: order.orderNumber, locationType: assignType, locationName: targetDoc.name },
         }, session);
-        (0, socket_1.emitToShop)(String(shop._id), 'order:assigned', {
-            orderId: order._id,
-            orderNumber: order.orderNumber,
-            totalAmount: order.totalAmount,
-        });
-        await (0, auditService_1.createNotification)({
-            organizationId: params.organizationId,
-            shopId: String(shop._id),
-            title: 'New Order Assigned',
-            message: `Order ${order.orderNumber} assigned to your shop. Please accept or reject.`,
-            type: 'ORDER',
-            referenceType: 'ORDER',
-            referenceId: String(order._id),
-        });
+        if (assignType === 'SHOP') {
+            (0, socket_1.emitToShop)(String(targetDoc._id), 'order:assigned', { orderId: order._id, orderNumber: order.orderNumber, totalAmount: order.totalAmount });
+            await (0, auditService_1.createNotification)({
+                organizationId: params.organizationId,
+                shopId: String(targetDoc._id),
+                title: 'New Order Assigned',
+                message: `Order ${order.orderNumber} assigned to your shop. Please accept or reject.`,
+                type: 'ORDER',
+                referenceType: 'ORDER',
+                referenceId: String(order._id),
+            });
+        }
+        else {
+            (0, socket_1.emitToPlant)(String(targetDoc._id), 'order:assigned', { orderId: order._id, orderNumber: order.orderNumber, totalAmount: order.totalAmount });
+            await (0, auditService_1.createNotification)({
+                organizationId: params.organizationId,
+                plantId: String(targetDoc._id),
+                title: 'New Order Assigned',
+                message: `Order ${order.orderNumber} assigned to your plant. Please accept or reject.`,
+                type: 'ORDER',
+                referenceType: 'ORDER',
+                referenceId: String(order._id),
+            });
+        }
         return { order, assignment };
     });
 }
 async function shopRespondToOrder(params) {
+    const locType = params.locationType === 'PLANT' || params.plantId ? 'PLANT' : 'SHOP';
+    const locId = locType === 'PLANT' ? params.plantId : params.shopId;
+    if (!locId) {
+        throw new apiResponse_1.AppError(`${locType} ID is required`, 400, 'LOCATION_REQUIRED');
+    }
     return (0, transaction_1.runInTransaction)(async (session) => {
-        const order = await models_1.Order.findOne({
-            _id: params.orderId,
-            organizationId: params.organizationId,
-            assignedShopId: params.shopId,
-        }).session(session || null);
-        if (!order) {
-            throw new apiResponse_1.AppError('Order not found for this shop', 404, 'ORDER_NOT_FOUND');
-        }
-        if (order.orderStatus !== constants_1.ORDER_STATUS.ASSIGNED) {
-            throw new apiResponse_1.AppError(`Order cannot be responded to in status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
-        }
-        const assignment = await models_1.OrderAssignment.findOne({
-            orderId: order._id,
-            shopId: params.shopId,
-            status: 'PENDING_ACCEPTANCE',
-        }).session(session || null);
         if (params.action === 'ACCEPT') {
-            const items = await models_1.OrderItem.find({ orderId: order._id }).session(session || null);
+            const locDoc = locType === 'PLANT'
+                ? await models_1.Plant.findOne({ _id: locId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null).lean()
+                : await models_1.Shop.findOne({ _id: locId, organizationId: params.organizationId, isActive: true, isDeleted: false }).session(session || null).lean();
+            if (!locDoc) {
+                throw new apiResponse_1.AppError(`Active ${locType.toLowerCase()} not found`, 404, 'LOCATION_NOT_FOUND');
+            }
+            const assignedMatch = locType === 'PLANT'
+                ? { orderStatus: constants_1.ORDER_STATUS.ASSIGNED, assignedPlantId: locId }
+                : { orderStatus: constants_1.ORDER_STATUS.ASSIGNED, assignedShopId: locId };
+            const claimedOrder = await models_1.Order.findOneAndUpdate({
+                _id: params.orderId,
+                organizationId: params.organizationId,
+                $or: [
+                    { orderStatus: { $in: [constants_1.ORDER_STATUS.PLACED, constants_1.ORDER_STATUS.REJECTED] }, assignedShopId: null, assignedPlantId: null },
+                    assignedMatch,
+                ],
+            }, {
+                $set: {
+                    orderStatus: constants_1.ORDER_STATUS.ACCEPTED,
+                    assignedLocationType: locType,
+                    assignedShopId: locType === 'SHOP' ? locDoc._id : null,
+                    assignedPlantId: locType === 'PLANT' ? locDoc._id : null,
+                    acceptedBy: new mongoose_1.default.Types.ObjectId(params.userId),
+                    acceptedAt: new Date(),
+                    ...(locType === 'SHOP' ? {} : {}),
+                },
+            }, { new: true, session: session || undefined });
+            if (!claimedOrder) {
+                const existing = await models_1.Order.findOne({ _id: params.orderId, organizationId: params.organizationId })
+                    .populate('assignedShopId', 'name')
+                    .populate('assignedPlantId', 'name')
+                    .session(session || null)
+                    .lean();
+                if (!existing) {
+                    throw new apiResponse_1.AppError('Order not found', 404, 'ORDER_NOT_FOUND');
+                }
+                const holderName = existing.assignedPlantId?.name || existing.assignedShopId?.name;
+                if (holderName) {
+                    throw new apiResponse_1.AppError(`This order has already been accepted/claimed by ${holderName}!`, 409, 'ORDER_ALREADY_CLAIMED');
+                }
+                throw new apiResponse_1.AppError(`Order cannot be accepted in status ${existing.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
+            }
+            const items = await models_1.OrderItem.find({ orderId: claimedOrder._id }).session(session || null);
             for (const item of items) {
                 await (0, inventoryService_1.reserveStockFEFO)({
                     organizationId: params.organizationId,
-                    shopId: params.shopId,
-                    orderId: String(order._id),
+                    locationType: locType,
+                    shopId: locType === 'SHOP' ? String(locDoc._id) : null,
+                    plantId: locType === 'PLANT' ? String(locDoc._id) : null,
+                    orderId: String(claimedOrder._id),
                     productId: String(item.productId),
                     quantity: item.quantity,
                     createdBy: params.userId,
                 }, session);
             }
+            const assignment = await models_1.OrderAssignment.findOne({
+                orderId: claimedOrder._id,
+                ...(locType === 'PLANT' ? { plantId: locDoc._id } : { shopId: locDoc._id }),
+                status: 'PENDING_ACCEPTANCE',
+            }).session(session || null);
             if (assignment) {
                 assignment.status = 'ACCEPTED';
                 assignment.respondedBy = new mongoose_1.default.Types.ObjectId(params.userId);
                 assignment.respondedAt = new Date();
                 await assignment.save(session ? { session } : undefined);
             }
-            order.orderStatus = constants_1.ORDER_STATUS.ACCEPTED;
-            if (order.fulfillmentType === 'PICKUP') {
-                order.pickupOtp = (0, jwt_1.generateOtp)(6);
+            else {
+                await models_1.OrderAssignment.create([
+                    {
+                        organizationId: params.organizationId,
+                        orderId: claimedOrder._id,
+                        locationType: locType,
+                        shopId: locType === 'SHOP' ? locDoc._id : null,
+                        plantId: locType === 'PLANT' ? locDoc._id : null,
+                        assignedBy: new mongoose_1.default.Types.ObjectId(params.userId),
+                        assignedAt: new Date(),
+                        status: 'ACCEPTED',
+                        respondedBy: new mongoose_1.default.Types.ObjectId(params.userId),
+                        respondedAt: new Date(),
+                    },
+                ], session ? { session } : undefined);
+            }
+            await models_1.PaymentVerification.updateMany({ orderId: claimedOrder._id }, { $set: { locationType: locType, shopId: locType === 'SHOP' ? locDoc._id : null, plantId: locType === 'PLANT' ? locDoc._id : null } }, session ? { session } : undefined);
+            if (claimedOrder.fulfillmentType === 'PICKUP') {
+                claimedOrder.pickupOtp = (0, jwt_1.generateOtp)(6);
             }
             else {
-                order.deliveryOtp = (0, jwt_1.generateOtp)(6);
+                claimedOrder.deliveryOtp = (0, jwt_1.generateOtp)(6);
             }
-            await order.save(session ? { session } : undefined);
+            await claimedOrder.save(session ? { session } : undefined);
             await models_1.OrderStatusHistory.create([
                 {
                     organizationId: params.organizationId,
-                    orderId: order._id,
-                    fromStatus: constants_1.ORDER_STATUS.ASSIGNED,
+                    orderId: claimedOrder._id,
+                    fromStatus: constants_1.ORDER_STATUS.PLACED,
                     toStatus: constants_1.ORDER_STATUS.ACCEPTED,
                     changedBy: params.userId,
                     role: params.userRole,
-                    note: 'Shop accepted order and reserved inventory',
+                    note: `Accepted by ${locType === 'PLANT' ? 'Plant' : 'Shop'} ${locDoc.name} and stock reserved`,
                 },
             ], session ? { session } : undefined);
-            if (order.customerUserId) {
-                (0, socket_1.emitToUser)(String(order.customerUserId), 'order:status_updated', {
-                    orderId: order._id,
-                    orderStatus: order.orderStatus,
+            await broadcastOrderEvent(params.organizationId, 'order:claimed', {
+                orderId: claimedOrder._id,
+                orderNumber: claimedOrder.orderNumber,
+                locationType: locType,
+                locationName: locDoc.name,
+            });
+            if (claimedOrder.customerUserId) {
+                (0, socket_1.emitToUser)(String(claimedOrder.customerUserId), 'order:status_updated', {
+                    orderId: claimedOrder._id,
+                    orderStatus: claimedOrder.orderStatus,
                 });
             }
-            return order;
+            return claimedOrder;
         }
-        // REJECT: Return order to Admin's Unassigned Queue!
+        // REJECT: only valid for an order currently ASSIGNED to this specific location
+        const order = await models_1.Order.findOne(buildOwnerOrderFilter({
+            orderId: params.orderId,
+            organizationId: params.organizationId,
+            locationType: locType,
+            shopId: locType === 'SHOP' ? locId : null,
+            plantId: locType === 'PLANT' ? locId : null,
+        })).session(session || null);
+        if (!order) {
+            throw new apiResponse_1.AppError('Order not found for your location', 404, 'ORDER_NOT_FOUND');
+        }
+        if (order.orderStatus !== constants_1.ORDER_STATUS.ASSIGNED) {
+            throw new apiResponse_1.AppError(`Order cannot be rejected in status ${order.orderStatus}`, 400, 'INVALID_ORDER_STATUS');
+        }
         if ([constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
-            throw new apiResponse_1.AppError('Cannot reject order after online/UPI payment is already verified for your shop. Please cancel the order instead.', 400, 'PAYMENT_ALREADY_VERIFIED');
+            throw new apiResponse_1.AppError('Cannot reject order after online/UPI payment is already verified for your location. Please cancel the order instead.', 400, 'PAYMENT_ALREADY_VERIFIED');
         }
         if (!params.rejectionReason?.trim()) {
             throw new apiResponse_1.AppError('Rejection reason is required', 400, 'REJECTION_REASON_REQUIRED');
         }
+        const assignment = await models_1.OrderAssignment.findOne({
+            orderId: order._id,
+            ...(locType === 'PLANT' ? { plantId: locId } : { shopId: locId }),
+            status: 'PENDING_ACCEPTANCE',
+        }).session(session || null);
         if (assignment) {
             assignment.status = 'REJECTED';
             assignment.respondedBy = new mongoose_1.default.Types.ObjectId(params.userId);
@@ -339,9 +499,12 @@ async function shopRespondToOrder(params) {
             assignment.rejectionReason = params.rejectionReason.trim();
             await assignment.save(session ? { session } : undefined);
         }
+        order.assignedLocationType = null;
         order.assignedShopId = null;
+        order.assignedPlantId = null;
         order.orderStatus = constants_1.ORDER_STATUS.PLACED;
         await order.save(session ? { session } : undefined);
+        await models_1.PaymentVerification.updateMany({ organizationId: params.organizationId, orderId: order._id }, { $set: { shopId: null, assignedLocationType: null, assignedPlantId: null } }, session ? { session } : undefined);
         await models_1.OrderStatusHistory.create([
             {
                 organizationId: params.organizationId,
@@ -350,10 +513,10 @@ async function shopRespondToOrder(params) {
                 toStatus: constants_1.ORDER_STATUS.PLACED,
                 changedBy: params.userId,
                 role: params.userRole,
-                note: `Rejected by shop (${params.rejectionReason.trim()}); returned to unassigned queue`,
+                note: `Rejected by ${locType.toLowerCase()} (${params.rejectionReason.trim()}); returned to open queue`,
             },
         ], session ? { session } : undefined);
-        (0, socket_1.emitToAdmins)(params.organizationId, 'order:returned_unassigned', {
+        await broadcastOrderEvent(params.organizationId, 'order:returned_unassigned', {
             orderId: order._id,
             orderNumber: order.orderNumber,
             reason: params.rejectionReason.trim(),
@@ -361,8 +524,8 @@ async function shopRespondToOrder(params) {
         await (0, auditService_1.createNotification)({
             organizationId: params.organizationId,
             targetRole: constants_1.ROLES.SUPER_ADMIN,
-            title: 'Order Returned to Unassigned Queue',
-            message: `Order ${order.orderNumber} was rejected by shop: ${params.rejectionReason.trim()}`,
+            title: 'Order Returned to Open Queue',
+            message: `Order ${order.orderNumber} was rejected (${params.rejectionReason.trim()}) and is open again.`,
             type: 'WARNING',
             referenceType: 'ORDER',
             referenceId: String(order._id),
@@ -417,7 +580,9 @@ async function submitUpiPaymentProof(params) {
             {
                 organizationId: params.organizationId,
                 orderId: order._id,
+                locationType: order.assignedLocationType || (order.assignedPlantId ? 'PLANT' : order.assignedShopId ? 'SHOP' : null),
                 shopId: order.assignedShopId || null,
+                plantId: order.assignedPlantId || null,
                 upiIdUsed: shopUpiId,
                 expectedAmount: order.totalAmount,
                 submittedAmount: params.submittedAmount ?? order.totalAmount,
@@ -455,9 +620,13 @@ async function verifyUpiPayment(params) {
         if (order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.VERIFIED || order.paymentStatus === constants_1.ORDER_PAYMENT_STATUS.PAID) {
             throw new apiResponse_1.AppError('Payment for this order is already verified', 400, 'ALREADY_VERIFIED');
         }
-        if (params.reviewerRole !== constants_1.ROLES.SUPER_ADMIN &&
-            String(order.assignedShopId) !== String(params.reviewerShopId)) {
-            throw new apiResponse_1.AppError('You can only verify payments for your assigned shop orders', 403, 'FORBIDDEN');
+        const owner = resolveOrderOwner(order);
+        if (params.reviewerRole !== constants_1.ROLES.SUPER_ADMIN) {
+            const isMatchingShop = owner?.locationType === 'SHOP' && params.reviewerShopId && owner.shopId === String(params.reviewerShopId);
+            const isMatchingPlant = owner?.locationType === 'PLANT' && params.reviewerPlantId && owner.plantId === String(params.reviewerPlantId);
+            if (!isMatchingShop && !isMatchingPlant) {
+                throw new apiResponse_1.AppError('You can only verify payments for orders accepted by your location', 403, 'FORBIDDEN');
+            }
         }
         verification.status = params.decision;
         verification.reviewedBy = new mongoose_1.default.Types.ObjectId(params.reviewerUserId);
@@ -475,8 +644,8 @@ async function verifyUpiPayment(params) {
             _id: { $ne: verification._id },
             status: 'SUBMITTED',
         }, { $set: { status: 'REJECTED', reviewNote: 'Superseded by verified payment' } }, session ? { session } : undefined);
-        if (!order.assignedShopId) {
-            throw new apiResponse_1.AppError('Order must be assigned to a Shop before verifying UPI payment into Shop Online Gala', 400, 'SHOP_ASSIGNMENT_REQUIRED');
+        if (!owner) {
+            throw new apiResponse_1.AppError('Order must be accepted/assigned to a Plant or Shop before verifying UPI payment into Online Gala', 400, 'SHOP_ASSIGNMENT_REQUIRED');
         }
         if (Math.abs((verification.submittedAmount || 0) - verification.expectedAmount) > 0.01) {
             throw new apiResponse_1.AppError(`Submitted UPI amount (${verification.submittedAmount}) does not match expected order amount (${verification.expectedAmount})`, 400, 'AMOUNT_MISMATCH');
@@ -490,8 +659,9 @@ async function verifyUpiPayment(params) {
             const [createdPayment] = await models_1.Payment.create([
                 {
                     organizationId: params.organizationId,
-                    locationType: 'SHOP',
-                    shopId: order.assignedShopId,
+                    locationType: owner.locationType,
+                    shopId: owner.shopId,
+                    plantId: owner.plantId,
                     referenceType: 'ORDER',
                     referenceId: order._id,
                     idempotencyKey,
@@ -512,8 +682,9 @@ async function verifyUpiPayment(params) {
             payment = createdPayment;
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: String(order.assignedShopId),
+                locationType: owner.locationType,
+                shopId: owner.shopId,
+                plantId: owner.plantId,
                 accountType: constants_1.GALA_TYPES.ONLINE_GALA,
                 idempotencyKey: `GALA:${idempotencyKey}`,
                 transactionType: 'ORDER_PAYMENT_IN',
@@ -533,7 +704,8 @@ async function verifyUpiPayment(params) {
             organizationId: params.organizationId,
             actorUserId: params.reviewerUserId,
             actorRole: params.reviewerRole,
-            shopId: String(order.assignedShopId),
+            shopId: owner.shopId,
+            plantId: owner.plantId,
             action: 'VERIFY_UPI_PAYMENT',
             entityType: 'Order',
             entityId: String(order._id),
@@ -544,36 +716,38 @@ async function verifyUpiPayment(params) {
 }
 async function assignDeliveryBoyToOrder(params) {
     return (0, transaction_1.runInTransaction)(async (session) => {
-        const order = await models_1.Order.findOne({
-            _id: params.orderId,
-            organizationId: params.organizationId,
-            assignedShopId: params.shopId,
-        }).session(session || null);
+        const order = await models_1.Order.findOne(buildOwnerOrderFilter(params)).session(session || null);
         if (!order)
-            throw new apiResponse_1.AppError('Order not found for this shop', 404, 'ORDER_NOT_FOUND');
+            throw new apiResponse_1.AppError('Order not found for your location', 404, 'ORDER_NOT_FOUND');
         if (order.fulfillmentType !== 'DELIVERY') {
             throw new apiResponse_1.AppError('Cannot assign delivery boy to a Shop Pickup order', 400, 'INVALID_FULFILLMENT');
         }
         if (![constants_1.ORDER_STATUS.ACCEPTED, constants_1.ORDER_STATUS.PREPARING].includes(order.orderStatus)) {
             throw new apiResponse_1.AppError(`Order must be ACCEPTED or PREPARING first`, 400, 'INVALID_ORDER_STATUS');
         }
-        const deliveryUser = await models_1.User.findOne({
+        const owner = resolveOrderOwner(order);
+        const deliveryQuery = {
             _id: params.deliveryBoyId,
             organizationId: params.organizationId,
-            shopId: params.shopId,
             role: constants_1.ROLES.DELIVERY_BOY,
             isActive: true,
             isDeleted: false,
-        }).session(session || null);
+        };
+        if (owner?.locationType === 'SHOP' && owner.shopId) {
+            deliveryQuery.shopId = owner.shopId;
+        }
+        const deliveryUser = await models_1.User.findOne(deliveryQuery).session(session || null);
         if (!deliveryUser)
-            throw new apiResponse_1.AppError('Delivery boy not found for this shop or inactive', 404, 'DELIVERY_BOY_NOT_FOUND');
+            throw new apiResponse_1.AppError('Delivery boy not found or inactive', 404, 'DELIVERY_BOY_NOT_FOUND');
         let deliveryAssignment = await models_1.DeliveryAssignment.findOne({ orderId: order._id }).session(session || null);
         if (!deliveryAssignment) {
             const [created] = await models_1.DeliveryAssignment.create([
                 {
                     organizationId: params.organizationId,
                     orderId: order._id,
-                    shopId: params.shopId,
+                    locationType: owner?.locationType || 'SHOP',
+                    shopId: owner?.shopId || null,
+                    plantId: owner?.plantId || null,
                     deliveryBoyId: deliveryUser._id,
                     assignedBy: params.assignedBy,
                     status: constants_1.DELIVERY_STATUS.ASSIGNED,
@@ -584,7 +758,13 @@ async function assignDeliveryBoyToOrder(params) {
         }
         else {
             deliveryAssignment.deliveryBoyId = deliveryUser._id;
+            deliveryAssignment.assignedBy = params.assignedBy;
+            deliveryAssignment.assignedAt = new Date();
             deliveryAssignment.status = constants_1.DELIVERY_STATUS.ASSIGNED;
+            deliveryAssignment.pickedUpAt = null;
+            deliveryAssignment.deliveredAt = null;
+            deliveryAssignment.failureReason = '';
+            deliveryAssignment.codAmountCollected = 0;
             await deliveryAssignment.save(session ? { session } : undefined);
         }
         order.deliveryBoyId = deliveryUser._id;
@@ -682,13 +862,15 @@ async function updateDeliveryProgress(params) {
                 createdBy: params.deliveryBoyId,
                 reason: `Delivery ${params.status.toLowerCase()}: ${assignment.failureReason}`,
             }, session);
-            if (order.assignedShopId &&
+            const failOwner = resolveOrderOwner(order);
+            if (failOwner &&
                 [constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
                 const galaType = order.paymentMethod === 'UPI' ? constants_1.GALA_TYPES.ONLINE_GALA : constants_1.GALA_TYPES.CASH_GALA;
                 await (0, galaService_1.recordGalaTransaction)({
                     organizationId: params.organizationId,
-                    locationType: 'SHOP',
-                    shopId: String(order.assignedShopId),
+                    locationType: failOwner.locationType,
+                    shopId: failOwner.shopId,
+                    plantId: failOwner.plantId,
                     accountType: galaType,
                     idempotencyKey: `REVERSAL:ORDER:${order._id}`,
                     transactionType: 'REVERSAL',
@@ -725,13 +907,9 @@ async function updateDeliveryProgress(params) {
 }
 async function confirmCodDeliveryCollection(params) {
     return (0, transaction_1.runInTransaction)(async (session) => {
-        const order = await models_1.Order.findOne({
-            _id: params.orderId,
-            organizationId: params.organizationId,
-            assignedShopId: params.shopId,
-        }).session(session || null);
+        const order = await models_1.Order.findOne(buildOwnerOrderFilter(params)).session(session || null);
         if (!order)
-            throw new apiResponse_1.AppError('Order not found for this shop', 404, 'ORDER_NOT_FOUND');
+            throw new apiResponse_1.AppError('Order not found for your location', 404, 'ORDER_NOT_FOUND');
         if (order.paymentMethod !== 'COD') {
             throw new apiResponse_1.AppError('Order payment method is not COD', 400, 'NOT_COD_ORDER');
         }
@@ -754,6 +932,7 @@ async function confirmCodDeliveryCollection(params) {
         if (Math.abs(amount - order.totalAmount) > 0.01) {
             throw new apiResponse_1.AppError(`Collected COD amount (${amount}) must match order total (${order.totalAmount})`, 400, 'INVALID_COD_AMOUNT');
         }
+        const owner = resolveOrderOwner(order);
         const idempotencyKey = `COD_ORDER:${order._id}`;
         const existing = await models_1.Payment.findOne({
             organizationId: params.organizationId,
@@ -765,8 +944,9 @@ async function confirmCodDeliveryCollection(params) {
         const [payment] = await models_1.Payment.create([
             {
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: params.shopId,
+                locationType: owner?.locationType || 'SHOP',
+                shopId: owner?.shopId || null,
+                plantId: owner?.plantId || null,
                 referenceType: 'ORDER',
                 referenceId: order._id,
                 idempotencyKey,
@@ -785,8 +965,9 @@ async function confirmCodDeliveryCollection(params) {
         ], session ? { session } : undefined);
         await (0, galaService_1.recordGalaTransaction)({
             organizationId: params.organizationId,
-            locationType: 'SHOP',
-            shopId: params.shopId,
+            locationType: owner?.locationType || 'SHOP',
+            shopId: owner?.shopId || null,
+            plantId: owner?.plantId || null,
             accountType: constants_1.GALA_TYPES.CASH_GALA,
             idempotencyKey: `GALA:${idempotencyKey}`,
             transactionType: 'ORDER_PAYMENT_IN',
@@ -814,7 +995,8 @@ async function confirmCodDeliveryCollection(params) {
             organizationId: params.organizationId,
             actorUserId: params.staffUserId,
             actorRole: params.staffRole,
-            shopId: params.shopId,
+            shopId: owner?.shopId || null,
+            plantId: owner?.plantId || null,
             action: 'CONFIRM_COD_COLLECTION',
             entityType: 'Order',
             entityId: String(order._id),
@@ -825,15 +1007,11 @@ async function confirmCodDeliveryCollection(params) {
 }
 async function markOrderReadyForPickup(params) {
     return (0, transaction_1.runInTransaction)(async (session) => {
-        const order = await models_1.Order.findOne({
-            _id: params.orderId,
-            organizationId: params.organizationId,
-            assignedShopId: params.shopId,
-        }).session(session || null);
+        const order = await models_1.Order.findOne(buildOwnerOrderFilter(params)).session(session || null);
         if (!order)
-            throw new apiResponse_1.AppError('Order not found for this shop', 404, 'ORDER_NOT_FOUND');
+            throw new apiResponse_1.AppError('Order not found for your location', 404, 'ORDER_NOT_FOUND');
         if (order.fulfillmentType !== 'PICKUP') {
-            throw new apiResponse_1.AppError('Order is not a Shop Pickup order', 400, 'INVALID_FULFILLMENT');
+            throw new apiResponse_1.AppError('Order is not a Pickup order', 400, 'INVALID_FULFILLMENT');
         }
         if (![constants_1.ORDER_STATUS.ACCEPTED, constants_1.ORDER_STATUS.PREPARING].includes(order.orderStatus)) {
             throw new apiResponse_1.AppError(`Order must be ACCEPTED or PREPARING before marking ready for pickup (current: ${order.orderStatus})`, 400, 'INVALID_ORDER_STATUS');
@@ -851,7 +1029,7 @@ async function markOrderReadyForPickup(params) {
                 toStatus: constants_1.ORDER_STATUS.READY_FOR_PICKUP,
                 changedBy: params.staffUserId,
                 role: params.staffRole,
-                note: 'Order prepared and ready for customer shop pickup',
+                note: 'Order prepared and ready for customer pickup',
             },
         ], session ? { session } : undefined);
         if (order.customerUserId) {
@@ -870,15 +1048,11 @@ async function markOrderReadyForPickup(params) {
 }
 async function completeShopPickupWithOtp(params) {
     return (0, transaction_1.runInTransaction)(async (session) => {
-        const order = await models_1.Order.findOne({
-            _id: params.orderId,
-            organizationId: params.organizationId,
-            assignedShopId: params.shopId,
-        }).session(session || null);
+        const order = await models_1.Order.findOne(buildOwnerOrderFilter(params)).session(session || null);
         if (!order)
-            throw new apiResponse_1.AppError('Order not found for this shop', 404, 'ORDER_NOT_FOUND');
+            throw new apiResponse_1.AppError('Order not found for your location', 404, 'ORDER_NOT_FOUND');
         if (order.fulfillmentType !== 'PICKUP') {
-            throw new apiResponse_1.AppError('Order is not a Shop Pickup order', 400, 'INVALID_FULFILLMENT');
+            throw new apiResponse_1.AppError('Order is not a Pickup order', 400, 'INVALID_FULFILLMENT');
         }
         if (order.orderStatus !== constants_1.ORDER_STATUS.READY_FOR_PICKUP) {
             throw new apiResponse_1.AppError('Order must be READY_FOR_PICKUP before OTP verification', 400, 'INVALID_ORDER_STATUS');
@@ -894,6 +1068,7 @@ async function completeShopPickupWithOtp(params) {
             orderId: String(order._id),
             createdBy: params.staffUserId,
         }, session);
+        const owner = resolveOrderOwner(order);
         if (order.paymentMethod === 'COD' && order.paymentStatus !== constants_1.ORDER_PAYMENT_STATUS.PAID) {
             const idempotencyKey = `PICKUP_COD:${order._id}`;
             const existing = await models_1.Payment.findOne({ organizationId: params.organizationId, idempotencyKey }).session(session || null);
@@ -901,8 +1076,9 @@ async function completeShopPickupWithOtp(params) {
                 await models_1.Payment.create([
                     {
                         organizationId: params.organizationId,
-                        locationType: 'SHOP',
-                        shopId: params.shopId,
+                        locationType: owner?.locationType || 'SHOP',
+                        shopId: owner?.shopId || null,
+                        plantId: owner?.plantId || null,
                         referenceType: 'ORDER',
                         referenceId: order._id,
                         idempotencyKey,
@@ -915,14 +1091,15 @@ async function completeShopPickupWithOtp(params) {
                         collectedBy: params.staffUserId,
                         verifiedBy: params.staffUserId,
                         verifiedAt: new Date(),
-                        notes: `Cash collected at shop pickup for ${order.orderNumber}`,
+                        notes: `Cash collected at pickup for ${order.orderNumber}`,
                         createdBy: params.staffUserId,
                     },
                 ], session ? { session } : undefined);
                 await (0, galaService_1.recordGalaTransaction)({
                     organizationId: params.organizationId,
-                    locationType: 'SHOP',
-                    shopId: params.shopId,
+                    locationType: owner?.locationType || 'SHOP',
+                    shopId: owner?.shopId || null,
+                    plantId: owner?.plantId || null,
                     accountType: constants_1.GALA_TYPES.CASH_GALA,
                     idempotencyKey: `GALA:${idempotencyKey}`,
                     transactionType: 'ORDER_PAYMENT_IN',
@@ -930,7 +1107,7 @@ async function completeShopPickupWithOtp(params) {
                     amount: order.totalAmount,
                     referenceType: 'ORDER',
                     referenceId: String(order._id),
-                    reason: `Shop Pickup Cash Collection (${order.orderNumber})`,
+                    reason: `Pickup Cash Collection (${order.orderNumber})`,
                     createdBy: params.staffUserId,
                 }, session);
             }
@@ -949,7 +1126,7 @@ async function completeShopPickupWithOtp(params) {
                 toStatus: constants_1.ORDER_STATUS.COMPLETED,
                 changedBy: params.staffUserId,
                 role: params.staffRole,
-                note: 'Shop pickup completed and verified via OTP',
+                note: 'Pickup completed and verified via OTP',
             },
         ], session ? { session } : undefined);
         return order;
@@ -973,6 +1150,12 @@ async function cancelOrder(params) {
             }
             query.assignedShopId = params.shopId;
         }
+        else if (params.actorRole === constants_1.ROLES.PLANT_ADMIN || params.actorRole === constants_1.ROLES.PLANT_STAFF) {
+            if (!params.plantId) {
+                throw new apiResponse_1.AppError('No plant assigned', 403, 'NO_PLANT_ASSIGNED');
+            }
+            query.assignedPlantId = params.plantId;
+        }
         const order = await models_1.Order.findOne(query).session(session || null);
         if (!order)
             throw new apiResponse_1.AppError('Order not found', 404, 'ORDER_NOT_FOUND');
@@ -985,13 +1168,15 @@ async function cancelOrder(params) {
             createdBy: params.actorUserId,
             reason: `Order cancelled: ${params.reason}`,
         }, session);
-        if (order.assignedShopId &&
+        const owner = resolveOrderOwner(order);
+        if (owner &&
             [constants_1.ORDER_PAYMENT_STATUS.VERIFIED, constants_1.ORDER_PAYMENT_STATUS.PAID].includes(order.paymentStatus)) {
             const galaType = order.paymentMethod === 'UPI' ? constants_1.GALA_TYPES.ONLINE_GALA : constants_1.GALA_TYPES.CASH_GALA;
             await (0, galaService_1.recordGalaTransaction)({
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: String(order.assignedShopId),
+                locationType: owner.locationType,
+                shopId: owner.shopId,
+                plantId: owner.plantId,
                 accountType: galaType,
                 idempotencyKey: `REVERSAL:ORDER:${order._id}`,
                 transactionType: 'REVERSAL',
@@ -1026,7 +1211,8 @@ async function cancelOrder(params) {
             organizationId: params.organizationId,
             actorUserId: params.actorUserId,
             actorRole: params.actorRole,
-            shopId: order.assignedShopId ? String(order.assignedShopId) : null,
+            shopId: owner?.shopId || null,
+            plantId: owner?.plantId || null,
             action: 'CANCEL_ONLINE_ORDER',
             entityType: 'Order',
             entityId: String(order._id),
@@ -1036,7 +1222,8 @@ async function cancelOrder(params) {
     });
 }
 async function createOrderInvoiceIfMissing(order, session) {
-    if (!order.assignedShopId)
+    const owner = resolveOrderOwner(order);
+    if (!owner)
         return;
     const existing = await models_1.Invoice.findOne({ orderId: order._id }).session(session || null);
     if (existing)
@@ -1046,7 +1233,9 @@ async function createOrderInvoiceIfMissing(order, session) {
     await models_1.Invoice.create([
         {
             organizationId: order.organizationId,
-            shopId: order.assignedShopId,
+            locationType: owner.locationType,
+            shopId: owner.shopId,
+            plantId: owner.plantId,
             invoiceNumber: `INV-${order.orderNumber}`,
             orderId: order._id,
             customerId: order.customerId,

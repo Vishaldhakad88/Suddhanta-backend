@@ -19,7 +19,9 @@ const apiResponse_1 = require("../utils/apiResponse");
 const constants_1 = require("../utils/constants");
 const pdfGenerator_1 = require("../utils/pdfGenerator");
 exports.createSaleSchema = zod_1.z.object({
-    shopId: zod_1.z.string().optional(),
+    locationType: zod_1.z.enum(['SHOP', 'PLANT']).nullable().optional(),
+    shopId: zod_1.z.string().nullable().optional(),
+    plantId: zod_1.z.string().nullable().optional(),
     idempotencyKey: zod_1.z.string().optional(),
     customerId: zod_1.z.string().nullable().optional(),
     customerName: zod_1.z.string().optional(),
@@ -40,34 +42,51 @@ exports.cancelSaleSchema = zod_1.z.object({
     reason: zod_1.z.string().min(2),
     mode: zod_1.z.enum(['CANCELLED', 'RETURNED']).optional().default('CANCELLED'),
 });
-function resolveShopId(req) {
-    if (req.user.role === constants_1.ROLES.SUPER_ADMIN) {
-        const sid = (req.body?.shopId || req.query?.shopId || req.params?.shopId);
-        if (!sid)
-            throw new apiResponse_1.AppError('shopId is required', 400, 'SHOP_REQUIRED');
-        return sid;
+function resolvePosLocation(req) {
+    if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+        if (!req.scope.plantId)
+            throw new apiResponse_1.AppError('No plant assigned', 403, 'NO_PLANT_ASSIGNED');
+        return { locationType: 'PLANT', plantId: req.scope.plantId, shopId: null };
     }
-    if (!req.scope.shopId)
-        throw new apiResponse_1.AppError('No shop assigned', 403, 'NO_SHOP_ASSIGNED');
-    return req.scope.shopId;
+    if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+        if (!req.scope.shopId)
+            throw new apiResponse_1.AppError('No shop assigned', 403, 'NO_SHOP_ASSIGNED');
+        return { locationType: 'SHOP', shopId: req.scope.shopId, plantId: null };
+    }
+    const reqLocType = req.body?.locationType || req.query?.locationType;
+    const reqPlantId = req.body?.plantId || req.query?.plantId || req.params?.plantId || null;
+    const reqShopId = req.body?.shopId || req.query?.shopId || req.params?.shopId || null;
+    if (reqLocType === 'PLANT' || (reqPlantId && reqLocType !== 'SHOP')) {
+        if (!reqPlantId)
+            throw new apiResponse_1.AppError('plantId is required', 400, 'PLANT_REQUIRED');
+        return { locationType: 'PLANT', plantId: String(reqPlantId), shopId: null };
+    }
+    if (!reqShopId)
+        throw new apiResponse_1.AppError('shopId or plantId is required', 400, 'LOCATION_REQUIRED');
+    return { locationType: 'SHOP', shopId: String(reqShopId), plantId: null };
 }
 async function getPosCatalog(req, res, next) {
     try {
-        const shopId = resolveShopId(req);
+        const loc = resolvePosLocation(req);
         const orgId = req.scope.organizationId;
+        const invMatch = loc.locationType === 'PLANT'
+            ? {
+                organizationId: new mongoose_1.default.Types.ObjectId(orgId),
+                locationType: 'PLANT',
+                plantId: new mongoose_1.default.Types.ObjectId(loc.plantId),
+            }
+            : {
+                organizationId: new mongoose_1.default.Types.ObjectId(orgId),
+                locationType: 'SHOP',
+                shopId: new mongoose_1.default.Types.ObjectId(loc.shopId),
+            };
         const [products, inventory] = await Promise.all([
             models_1.Product.find({ organizationId: orgId, isActive: true, isDeleted: false })
                 .populate('categoryId', 'name slug')
                 .sort({ name: 1 })
                 .lean(),
             models_1.Inventory.aggregate([
-                {
-                    $match: {
-                        organizationId: new mongoose_1.default.Types.ObjectId(orgId),
-                        locationType: 'SHOP',
-                        shopId: new mongoose_1.default.Types.ObjectId(shopId),
-                    },
-                },
+                { $match: invMatch },
                 {
                     $group: {
                         _id: '$productId',
@@ -83,7 +102,9 @@ async function getPosCatalog(req, res, next) {
         }
         const posProducts = products.map((p) => ({
             ...p,
-            sellingPrice: (0, models_1.resolveProductPriceForShop)(p, shopId),
+            sellingPrice: loc.locationType === 'PLANT'
+                ? p.defaultSellingPrice
+                : (0, models_1.resolveProductPriceForShop)(p, loc.shopId),
             availableStock: stockMap.get(String(p._id)) || 0,
         }));
         return (0, apiResponse_1.sendSuccess)(res, posProducts);
@@ -94,10 +115,12 @@ async function getPosCatalog(req, res, next) {
 }
 async function createPosSale(req, res, next) {
     try {
-        const shopId = resolveShopId(req);
+        const loc = resolvePosLocation(req);
         const result = await (0, posService_1.createCounterSale)({
             organizationId: req.scope.organizationId,
-            shopId,
+            locationType: loc.locationType,
+            shopId: loc.shopId,
+            plantId: loc.plantId,
             userId: req.user.id,
             userRole: req.user.role,
             ...req.body,
@@ -115,8 +138,14 @@ async function listSales(req, res, next) {
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
             filter.shopId = req.scope.shopId;
         }
-        else if (req.query.shopId) {
-            filter.shopId = req.query.shopId;
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            filter.plantId = req.scope.plantId;
+        }
+        else {
+            if (req.query.shopId)
+                filter.shopId = req.query.shopId;
+            if (req.query.plantId)
+                filter.plantId = req.query.plantId;
         }
         if (req.query.status)
             filter.status = req.query.status;
@@ -127,6 +156,7 @@ async function listSales(req, res, next) {
         const [sales, total] = await Promise.all([
             models_1.Sale.find(filter)
                 .populate('shopId', 'name code')
+                .populate('plantId', 'name code')
                 .populate('createdBy', 'name')
                 .sort({ createdAt: -1 })
                 .skip(skip)
@@ -153,7 +183,12 @@ async function getSaleDetail(req, res, next) {
         };
         if (req.scope.shopId)
             filter.shopId = req.scope.shopId;
-        const sale = await models_1.Sale.findOne(filter).populate('shopId', 'name code address phone').lean();
+        else if (req.scope.plantId)
+            filter.plantId = req.scope.plantId;
+        const sale = await models_1.Sale.findOne(filter)
+            .populate('shopId', 'name code address phone')
+            .populate('plantId', 'name code address phone')
+            .lean();
         if (!sale)
             return next(new apiResponse_1.AppError('Sale not found', 404, 'SALE_NOT_FOUND'));
         const [items, invoice] = await Promise.all([
@@ -174,12 +209,17 @@ async function cancelPosSale(req, res, next) {
         };
         if (req.scope.shopId)
             saleFilter.shopId = req.scope.shopId;
+        else if (req.scope.plantId)
+            saleFilter.plantId = req.scope.plantId;
         const existing = await models_1.Sale.findOne(saleFilter).lean();
         if (!existing)
             return next(new apiResponse_1.AppError('Sale not found', 404, 'SALE_NOT_FOUND'));
+        const locType = existing.locationType || (existing.plantId && !existing.shopId ? 'PLANT' : 'SHOP');
         const reversed = await (0, posService_1.cancelOrReturnSale)({
             organizationId: req.scope.organizationId,
-            shopId: String(existing.shopId),
+            locationType: locType,
+            shopId: existing.shopId ? String(existing.shopId) : null,
+            plantId: existing.plantId ? String(existing.plantId) : null,
             saleId: String(existing._id),
             userId: req.user.id,
             userRole: req.user.role,
@@ -198,16 +238,27 @@ function buildInvoiceScopeFilter(req) {
         organizationId: req.scope.organizationId,
     };
     if (req.user.role === constants_1.ROLES.CUSTOMER) {
-        filter.customerId = req.user.customerId || '__NONE__';
+        if (!req.user.customerId) {
+            filter._id = null;
+        }
+        else {
+            filter.customerId = req.user.customerId;
+        }
     }
     else if (req.scope.shopId) {
         filter.shopId = req.scope.shopId;
+    }
+    else if (req.scope.plantId) {
+        filter.plantId = req.scope.plantId;
     }
     return filter;
 }
 async function getInvoiceJson(req, res, next) {
     try {
-        const invoice = await models_1.Invoice.findOne(buildInvoiceScopeFilter(req)).populate('shopId', 'name code address phone').lean();
+        const invoice = await models_1.Invoice.findOne(buildInvoiceScopeFilter(req))
+            .populate('shopId', 'name code address phone')
+            .populate('plantId', 'name code address phone')
+            .lean();
         if (!invoice)
             return next(new apiResponse_1.AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
         return (0, apiResponse_1.sendSuccess)(res, invoice);
@@ -221,11 +272,13 @@ async function downloadInvoicePdf(req, res, next) {
         const invoice = await models_1.Invoice.findOne(buildInvoiceScopeFilter(req));
         if (!invoice)
             return next(new apiResponse_1.AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND'));
-        const [shop, settings] = await Promise.all([
-            models_1.Shop.findById(invoice.shopId).lean(),
+        const isPlantInvoice = invoice.locationType === 'PLANT' || (invoice.plantId && !invoice.shopId);
+        const [locDoc, settings] = await Promise.all([
+            isPlantInvoice ? models_1.Plant.findById(invoice.plantId).lean() : models_1.Shop.findById(invoice.shopId).lean(),
             models_1.BusinessSettings.findOne({ organizationId: invoice.organizationId }).lean(),
         ]);
-        const pdf = await (0, pdfGenerator_1.buildInvoicePdfBuffer)(invoice, shop?.name || 'Suddhanta Dairy Shop', shop?.address || '', shop?.phone || '', settings);
+        const fallbackName = isPlantInvoice ? 'Suddhanta Dairy Plant' : 'Suddhanta Dairy Shop';
+        const pdf = await (0, pdfGenerator_1.buildInvoicePdfBuffer)(invoice, locDoc?.name || fallbackName, locDoc?.address || '', locDoc?.phone || '', settings);
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename=${invoice.invoiceNumber}.pdf`);
         return res.send(pdf);

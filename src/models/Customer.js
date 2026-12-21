@@ -43,19 +43,30 @@ const customerShopAccountSchema = new mongoose_1.Schema({
     dueDate: { type: Date, default: null },
     lastPaymentDate: { type: Date, default: null },
 }, { _id: false });
+const customerPlantAccountSchema = new mongoose_1.Schema({
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', required: true },
+    openingBalance: { type: Number, default: 0 },
+    currentOutstanding: { type: Number, default: 0 },
+    creditLimit: { type: Number, default: 5000, min: 0 },
+    dueDate: { type: Date, default: null },
+    lastPaymentDate: { type: Date, default: null },
+}, { _id: false });
 const customerSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
     userId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
     createdByShopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    createdByPlantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
     name: { type: String, required: true, trim: true },
     phone: { type: String, required: true, trim: true },
     email: { type: String, default: '', lowercase: true, trim: true },
     address: { type: String, default: '', trim: true },
     shopAccounts: { type: [customerShopAccountSchema], default: [] },
+    plantAccounts: { type: [customerPlantAccountSchema], default: [] },
     isActive: { type: Boolean, default: true },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'customers' });
 customerSchema.index({ organizationId: 1, phone: 1 });
 customerSchema.index({ organizationId: 1, userId: 1 });
 customerSchema.index({ organizationId: 1, 'shopAccounts.shopId': 1 });
+customerSchema.index({ organizationId: 1, 'plantAccounts.plantId': 1 });
 exports.Customer = mongoose_1.default.model('Customer', customerSchema);

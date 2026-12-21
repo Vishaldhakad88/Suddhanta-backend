@@ -42,6 +42,7 @@ const milkCollectionSchema = new mongoose_1.Schema({
     shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
     supplierId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Supplier', required: true },
     milkProductId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Product', default: null },
+    idempotencyKey: { type: String, default: undefined },
     collectionDate: { type: Date, default: Date.now },
     shift: { type: String, enum: ['MORNING', 'EVENING'], default: 'MORNING' },
     milkType: { type: String, enum: ['COW', 'BUFFALO', 'MIXED'], default: 'COW' },
@@ -63,4 +64,5 @@ const milkCollectionSchema = new mongoose_1.Schema({
 milkCollectionSchema.index({ organizationId: 1, plantId: 1, collectionDate: -1 });
 milkCollectionSchema.index({ organizationId: 1, shopId: 1, collectionDate: -1 });
 milkCollectionSchema.index({ supplierId: 1, collectionDate: -1 });
+milkCollectionSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 exports.MilkCollection = mongoose_1.default.model('MilkCollection', milkCollectionSchema);

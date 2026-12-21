@@ -31,8 +31,11 @@ const constants_1 = require("../utils/constants");
 const transaction_1 = require("../utils/transaction");
 exports.supplierSchema = zod_1.z.object({
     farmerCode: zod_1.z.string().trim().optional(),
-    name: zod_1.z.string().min(2),
-    phone: zod_1.z.string().min(8),
+    name: zod_1.z.string().trim().min(2),
+    phone: zod_1.z.string().trim().refine((v) => {
+        const digits = v.replace(/\D/g, '');
+        return digits.length >= 10 && digits.length <= 15;
+    }, 'Enter a valid mobile number (at least 10 digits)'),
     email: zod_1.z.string().email().optional().or(zod_1.z.literal('')).default(''),
     address: zod_1.z.string().optional().default(''),
     supplierType: zod_1.z.enum(['FARMER', 'RAW_MATERIAL', 'PACKAGING', 'GENERAL']).default('FARMER'),
@@ -69,6 +72,7 @@ exports.milkCollectionSchema = zod_1.z.object({
     plantId: zod_1.z.string().nullable().optional(),
     shopId: zod_1.z.string().nullable().optional(),
     milkProductId: zod_1.z.string().nullable().optional(),
+    idempotencyKey: zod_1.z.string().optional(),
     shift: zod_1.z.enum(['MORNING', 'EVENING']).default('MORNING'),
     milkType: zod_1.z.enum(['COW', 'BUFFALO', 'MIXED']).default('COW'),
     quantityLitres: zod_1.z.coerce.number().positive(),
@@ -82,6 +86,7 @@ exports.milkCollectionSchema = zod_1.z.object({
     paymentMethod: zod_1.z.enum(['CASH', 'ONLINE', 'CREDIT']).default('CREDIT'),
     paidAmount: zod_1.z.coerce.number().min(0).optional(),
     notes: zod_1.z.string().optional().default(''),
+    collectionDate: zod_1.z.string().optional(),
 });
 exports.updateMilkCollectionSchema = exports.milkCollectionSchema
     .omit({ locationType: true, plantId: true, shopId: true })
@@ -221,6 +226,7 @@ async function getLocationAvailableMilkLitres(orgId, loc, looseMilkProductId, se
         plantId: loc.plantId ? new mongoose_1.default.Types.ObjectId(loc.plantId) : null,
         shopId: loc.shopId ? new mongoose_1.default.Types.ObjectId(loc.shopId) : null,
         productId: { $in: milkProductIds },
+        ...(strictSingleProduct ? { batchNumber: 'MILK-TANK' } : {}),
     };
     const mcMatch = {
         organizationId: new mongoose_1.default.Types.ObjectId(orgId),
@@ -285,9 +291,9 @@ async function getPlantDashboard(req, res, next) {
     try {
         const plantId = resolvePlantId(req);
         const orgId = req.scope.organizationId;
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        const [milkAllTime, milkToday, prodAllTime, prodToday, todayPurchases, inventoryAgg, expensesAgg, galas, tankInfo, supplierAgg] = await Promise.all([
+        const todayIstStr = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+        const todayStart = new Date(`${todayIstStr}T00:00:00.000+05:30`);
+        const [milkAllTime, milkToday, prodAllTime, prodToday, todayPurchases, inventoryAgg, expensesAgg, galas, tankInfo, supplierAgg, plantTotalOrders, plantPendingOrders, openOrdersCount, todayPlantCounterAgg, todayPlantOnlineAgg] = await Promise.all([
             models_1.MilkCollection.aggregate([
                 { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), shopId: null, qualityStatus: 'ACCEPTED' } },
                 { $group: { _id: null, totalLitres: { $sum: '$quantityLitres' }, totalAmount: { $sum: '$totalAmount' }, fatWeight: { $sum: { $multiply: ['$fatPercent', '$quantityLitres'] } } } },
@@ -356,6 +362,37 @@ async function getPlantDashboard(req, res, next) {
                 { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), supplierType: 'FARMER' } },
                 { $group: { _id: null, totalDue: { $sum: '$currentPayable' } } },
             ]),
+            models_1.Order.countDocuments({ organizationId: new mongoose_1.default.Types.ObjectId(orgId), assignedPlantId: new mongoose_1.default.Types.ObjectId(plantId) }),
+            models_1.Order.countDocuments({
+                organizationId: new mongoose_1.default.Types.ObjectId(orgId),
+                assignedPlantId: new mongoose_1.default.Types.ObjectId(plantId),
+                orderStatus: { $in: [constants_1.ORDER_STATUS.ASSIGNED, constants_1.ORDER_STATUS.ACCEPTED, constants_1.ORDER_STATUS.PREPARING, constants_1.ORDER_STATUS.READY_FOR_PICKUP, constants_1.ORDER_STATUS.OUT_FOR_DELIVERY] },
+            }),
+            models_1.Order.countDocuments({
+                organizationId: new mongoose_1.default.Types.ObjectId(orgId),
+                assignedShopId: null,
+                assignedPlantId: null,
+                orderStatus: { $in: [constants_1.ORDER_STATUS.PLACED, constants_1.ORDER_STATUS.REJECTED] },
+            }),
+            models_1.Sale.aggregate([
+                { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), status: 'COMPLETED', createdAt: { $gte: todayStart } } },
+                { $group: { _id: null, total: { $sum: '$totalAmount' } } },
+            ]),
+            models_1.Order.aggregate([
+                {
+                    $match: {
+                        organizationId: new mongoose_1.default.Types.ObjectId(orgId),
+                        assignedPlantId: new mongoose_1.default.Types.ObjectId(plantId),
+                        orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+                        $or: [
+                            { paymentStatus: { $in: [constants_1.ORDER_PAYMENT_STATUS.PAID, constants_1.ORDER_PAYMENT_STATUS.VERIFIED] } },
+                            { orderStatus: { $in: [constants_1.ORDER_STATUS.DELIVERED, constants_1.ORDER_STATUS.COMPLETED] } },
+                        ],
+                        createdAt: { $gte: todayStart },
+                    },
+                },
+                { $group: { _id: null, total: { $sum: '$totalAmount' } } },
+            ]),
         ]);
         const collected = milkAllTime[0]?.totalLitres || 0;
         const todayCollected = milkToday[0]?.totalLitres || 0;
@@ -363,6 +400,8 @@ async function getPlantDashboard(req, res, next) {
         const todayAvgFat = todayCollected > 0 ? Number(((milkToday[0]?.fatWeight || 0) / todayCollected).toFixed(2)) : 0;
         const cashGala = galas.find((g) => g.accountType === constants_1.GALA_TYPES.CASH_GALA)?.currentBalance || 0;
         const onlineGala = galas.find((g) => g.accountType === constants_1.GALA_TYPES.ONLINE_GALA)?.currentBalance || 0;
+        const todayCounterSales = todayPlantCounterAgg[0]?.total || 0;
+        const todayOnlineSales = todayPlantOnlineAgg[0]?.total || 0;
         return (0, apiResponse_1.sendSuccess)(res, {
             totalMilkCollection: collected,
             todayMilkCollection: todayCollected,
@@ -378,6 +417,13 @@ async function getPlantDashboard(req, res, next) {
             totalExpenses: expensesAgg[0]?.total || 0,
             cashGala,
             onlineGala,
+            todayCounterSales: Number(todayCounterSales.toFixed(2)),
+            todayOnlineSales: Number(todayOnlineSales.toFixed(2)),
+            todaysTotalSales: Number((todayCounterSales + todayOnlineSales).toFixed(2)),
+            totalOrders: plantTotalOrders + openOrdersCount,
+            pendingOrders: plantPendingOrders + openOrdersCount,
+            myPendingOrders: plantPendingOrders,
+            openOrdersCount,
         });
     }
     catch (err) {
@@ -546,6 +592,16 @@ async function createSupplier(req, res, next) {
             }
         }
         const opening = Number(req.body.openingBalance || 0);
+        const normalizedPhone = (0, apiResponse_1.normalizePhone)(req.body.phone);
+        const phoneRegex = (0, apiResponse_1.buildPhoneMatchRegex)(req.body.phone);
+        const dupPhone = await models_1.Supplier.findOne({
+            organizationId: req.scope.organizationId,
+            phone: phoneRegex,
+        }).lean();
+        if (dupPhone) {
+            const label = dupPhone.supplierType === 'FARMER' ? 'farmer' : 'supplier';
+            return next(new apiResponse_1.AppError(`A ${label} "${dupPhone.name}"${dupPhone.farmerCode ? ` (${dupPhone.farmerCode})` : ''} is already added with mobile number (${normalizedPhone}).`, 409, 'DUPLICATE_SUPPLIER_PHONE'));
+        }
         let farmerCode = req.body.farmerCode ? String(req.body.farmerCode).trim().toUpperCase() : '';
         if (farmerCode) {
             const dup = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, farmerCode }).lean();
@@ -571,6 +627,7 @@ async function createSupplier(req, res, next) {
         }
         const created = await models_1.Supplier.create({
             ...req.body,
+            phone: normalizedPhone,
             farmerCode,
             organizationId: req.scope.organizationId,
             plantId,
@@ -607,6 +664,16 @@ async function updateSupplier(req, res, next) {
                 return next(new apiResponse_1.AppError(`Farmer / Supplier ID "${nextCode}" is already assigned to ${dup.name}`, 409, 'DUPLICATE_FARMER_CODE'));
             }
             req.body.farmerCode = nextCode;
+        }
+        if (req.body.phone !== undefined && String(req.body.phone).trim()) {
+            const normalizedPhone = (0, apiResponse_1.normalizePhone)(req.body.phone);
+            const phoneRegex = (0, apiResponse_1.buildPhoneMatchRegex)(req.body.phone);
+            const dupPhone = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, phone: phoneRegex, _id: { $ne: supplier._id } }).lean();
+            if (dupPhone) {
+                const label = dupPhone.supplierType === 'FARMER' ? 'farmer' : 'supplier';
+                return next(new apiResponse_1.AppError(`A ${label} "${dupPhone.name}"${dupPhone.farmerCode ? ` (${dupPhone.farmerCode})` : ''} is already added with mobile number (${normalizedPhone}).`, 409, 'DUPLICATE_SUPPLIER_PHONE'));
+            }
+            req.body.phone = normalizedPhone;
         }
         for (const field of allowed) {
             if (req.body[field] !== undefined) {
@@ -857,10 +924,38 @@ async function listMilkCollections(req, res, next) {
         next(err);
     }
 }
+function resolveAdminCollectionDate(rawDate, shift, actorRole, fallbackDate = new Date()) {
+    const isAdmin = [constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.SHOP_ADMIN].includes(actorRole);
+    if (!rawDate || !String(rawDate).trim() || !isAdmin) {
+        return fallbackDate;
+    }
+    const raw = String(rawDate).trim();
+    const todayIst = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+    let parsed;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+        if (raw === todayIst) {
+            return fallbackDate;
+        }
+        const timePart = shift === 'EVENING' ? '18:00:00.000+05:30' : '08:00:00.000+05:30';
+        parsed = new Date(`${raw}T${timePart}`);
+    }
+    else {
+        parsed = new Date(raw);
+    }
+    if (Number.isNaN(parsed.getTime())) {
+        throw new apiResponse_1.AppError('Invalid collectionDate format', 400, 'INVALID_COLLECTION_DATE');
+    }
+    const parsedIstDay = new Date(parsed.getTime() + 5.5 * 3600000).toISOString().slice(0, 10);
+    if (parsedIstDay > todayIst) {
+        throw new apiResponse_1.AppError('Future-dated milk collection entries are not allowed', 400, 'FUTURE_DATE_NOT_ALLOWED');
+    }
+    return parsed;
+}
 async function createMilkCollection(req, res, next) {
     try {
         const loc = resolveMilkLocation(req);
         const data = req.body;
+        const resolvedCollectionDate = resolveAdminCollectionDate(data.collectionDate, data.shift, req.user.role, new Date());
         const supplierQuery = { _id: data.supplierId, organizationId: req.scope.organizationId };
         if (loc.locationType === 'SHOP') {
             supplierQuery.shopId = loc.shopId;
@@ -871,99 +966,146 @@ async function createMilkCollection(req, res, next) {
         const supplier = await models_1.Supplier.findOne(supplierQuery).lean();
         if (!supplier)
             return next(new apiResponse_1.AppError('Farmer / Supplier not found for this location', 404, 'SUPPLIER_NOT_FOUND'));
-        const entry = await (0, transaction_1.runInTransaction)(async (session) => {
-            const { locationDoc, milkProduct } = await resolveLocationDocAndMilkProduct(req.scope.organizationId, loc, data.milkProductId, session);
-            const defaultFatRates = locationDoc.milkFatRates || { cowRatePerFat: 7.5, buffaloRatePerFat: 8.5, mixedRatePerFat: 8.0 };
-            const defaultRatePerFat = data.milkType === 'BUFFALO'
-                ? defaultFatRates.buffaloRatePerFat
-                : data.milkType === 'MIXED'
-                    ? defaultFatRates.mixedRatePerFat
-                    : defaultFatRates.cowRatePerFat;
-            const ratePerFat = data.ratePerFat !== undefined ? Number(data.ratePerFat) : Number(defaultRatePerFat || 0);
-            const computedRatePerLitre = Number((data.fatPercent * ratePerFat).toFixed(2));
-            const ratePerLitre = data.ratePerLitre !== undefined ? Number(data.ratePerLitre) : computedRatePerLitre;
-            const totalAmount = data.qualityStatus === 'REJECTED' ? 0 : Number((data.quantityLitres * ratePerLitre).toFixed(2));
-            const paidAmount = data.qualityStatus === 'REJECTED' || data.paymentMethod === 'CREDIT'
-                ? 0
-                : Math.min(totalAmount, data.paidAmount !== undefined ? data.paidAmount : totalAmount);
-            const paymentStatus = totalAmount === 0 || paidAmount >= totalAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID';
-            const [created] = await models_1.MilkCollection.create([
-                {
-                    ...data,
+        let result;
+        try {
+            result = await (0, transaction_1.runInTransaction)(async (session) => {
+                if (data.idempotencyKey) {
+                    const existing = await models_1.MilkCollection.findOne({
+                        organizationId: req.scope.organizationId,
+                        idempotencyKey: data.idempotencyKey,
+                    }).session(session || null);
+                    if (existing) {
+                        return { entry: existing, duplicatePrevented: true };
+                    }
+                }
+                const recentDayStart = new Date(resolvedCollectionDate);
+                recentDayStart.setUTCHours(0, 0, 0, 0);
+                const recentDayEnd = new Date(recentDayStart.getTime() + 86400000);
+                const recentDup = await models_1.MilkCollection.findOne({
                     organizationId: req.scope.organizationId,
                     locationType: loc.locationType,
                     plantId: loc.plantId,
                     shopId: loc.shopId,
-                    milkProductId: milkProduct?._id || null,
-                    ratePerFat,
-                    ratePerLitre,
-                    totalAmount,
-                    paidAmount,
-                    paymentStatus,
-                    createdBy: req.user.id,
-                },
-            ], session ? { session } : undefined);
-            if (data.qualityStatus === 'ACCEPTED') {
-                if (milkProduct) {
-                    await (0, inventoryService_1.addStock)({
-                        organizationId: req.scope.organizationId,
-                        locationType: loc.locationType,
-                        plantId: loc.plantId,
-                        shopId: loc.shopId,
-                        productId: String(milkProduct._id),
-                        batchNumber: 'MILK-TANK',
-                        quantity: data.quantityLitres,
-                        costPrice: ratePerLitre,
-                        movementType: 'IN',
-                        referenceType: 'MILK_PROCUREMENT',
-                        referenceId: String(created._id),
-                        reason: `Farmer milk: ${supplier.name} (${data.quantityLitres}L @ ${data.fatPercent}% Fat)`,
-                        createdBy: req.user.id,
-                    }, session);
+                    supplierId: data.supplierId,
+                    shift: data.shift,
+                    milkType: data.milkType,
+                    quantityLitres: data.quantityLitres,
+                    fatPercent: data.fatPercent,
+                    collectionDate: { $gte: recentDayStart, $lt: recentDayEnd },
+                    createdAt: { $gte: new Date(Date.now() - 15000) },
+                }).session(session || null);
+                if (recentDup) {
+                    return { entry: recentDup, duplicatePrevented: true };
                 }
-                const unpaidDelta = Number((totalAmount - paidAmount).toFixed(2));
-                if (unpaidDelta !== 0) {
-                    await models_1.Supplier.updateOne({ _id: supplier._id }, { $inc: { currentPayable: unpaidDelta } }, session ? { session } : undefined);
-                }
-            }
-            if (paidAmount > 0 && data.paymentMethod !== 'CREDIT') {
-                const galaType = data.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
-                await models_1.Payment.create([
+                const { locationDoc, milkProduct } = await resolveLocationDocAndMilkProduct(req.scope.organizationId, loc, data.milkProductId, session);
+                const defaultFatRates = locationDoc.milkFatRates || { cowRatePerFat: 7.5, buffaloRatePerFat: 8.5, mixedRatePerFat: 8.0 };
+                const defaultRatePerFat = data.milkType === 'BUFFALO'
+                    ? defaultFatRates.buffaloRatePerFat
+                    : data.milkType === 'MIXED'
+                        ? defaultFatRates.mixedRatePerFat
+                        : defaultFatRates.cowRatePerFat;
+                const ratePerFat = data.ratePerFat !== undefined ? Number(data.ratePerFat) : Number(defaultRatePerFat || 0);
+                const computedRatePerLitre = Number((data.fatPercent * ratePerFat).toFixed(2));
+                const ratePerLitre = data.ratePerLitre !== undefined ? Number(data.ratePerLitre) : computedRatePerLitre;
+                const totalAmount = data.qualityStatus === 'REJECTED' ? 0 : Number((data.quantityLitres * ratePerLitre).toFixed(2));
+                const paidAmount = data.qualityStatus === 'REJECTED' || data.paymentMethod === 'CREDIT'
+                    ? 0
+                    : Math.min(totalAmount, data.paidAmount !== undefined ? data.paidAmount : totalAmount);
+                const paymentStatus = totalAmount === 0 || paidAmount >= totalAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID';
+                const [created] = await models_1.MilkCollection.create([
                     {
+                        ...data,
+                        collectionDate: resolvedCollectionDate,
                         organizationId: req.scope.organizationId,
                         locationType: loc.locationType,
                         plantId: loc.plantId,
                         shopId: loc.shopId,
-                        referenceType: 'MILK_PROCUREMENT',
-                        referenceId: created._id,
-                        supplierId: data.supplierId,
-                        paymentMethod: data.paymentMethod === 'CASH' ? 'CASH' : 'BANK_TRANSFER',
-                        direction: 'OUT',
-                        amount: paidAmount,
-                        status: 'COMPLETED',
-                        galaType,
-                        notes: `Milk collection payment (${data.quantityLitres}L ${data.milkType} @ ${data.fatPercent}% Fat)`,
+                        milkProductId: milkProduct?._id || null,
+                        idempotencyKey: data.idempotencyKey || undefined,
+                        ratePerFat,
+                        ratePerLitre,
+                        totalAmount,
+                        paidAmount,
+                        paymentStatus,
                         createdBy: req.user.id,
                     },
                 ], session ? { session } : undefined);
-                await (0, galaService_1.recordGalaTransaction)({
+                if (data.qualityStatus === 'ACCEPTED') {
+                    if (milkProduct) {
+                        await (0, inventoryService_1.addStock)({
+                            organizationId: req.scope.organizationId,
+                            locationType: loc.locationType,
+                            plantId: loc.plantId,
+                            shopId: loc.shopId,
+                            productId: String(milkProduct._id),
+                            batchNumber: 'MILK-TANK',
+                            quantity: data.quantityLitres,
+                            costPrice: ratePerLitre,
+                            movementType: 'IN',
+                            referenceType: 'MILK_PROCUREMENT',
+                            referenceId: String(created._id),
+                            reason: `Farmer milk: ${supplier.name} (${data.quantityLitres}L @ ${data.fatPercent}% Fat)`,
+                            createdBy: req.user.id,
+                        }, session);
+                    }
+                    const unpaidDelta = Number((totalAmount - paidAmount).toFixed(2));
+                    if (unpaidDelta !== 0) {
+                        await models_1.Supplier.updateOne({ _id: supplier._id }, { $inc: { currentPayable: unpaidDelta } }, session ? { session } : undefined);
+                    }
+                }
+                if (paidAmount > 0 && data.paymentMethod !== 'CREDIT') {
+                    const galaType = data.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
+                    await models_1.Payment.create([
+                        {
+                            organizationId: req.scope.organizationId,
+                            locationType: loc.locationType,
+                            plantId: loc.plantId,
+                            shopId: loc.shopId,
+                            referenceType: 'MILK_PROCUREMENT',
+                            referenceId: created._id,
+                            idempotencyKey: data.idempotencyKey ? `MILK_PAY:${data.idempotencyKey}` : undefined,
+                            supplierId: data.supplierId,
+                            paymentMethod: data.paymentMethod === 'CASH' ? 'CASH' : 'BANK_TRANSFER',
+                            direction: 'OUT',
+                            amount: paidAmount,
+                            status: 'COMPLETED',
+                            galaType,
+                            notes: `Milk collection payment (${data.quantityLitres}L ${data.milkType} @ ${data.fatPercent}% Fat)`,
+                            createdBy: req.user.id,
+                        },
+                    ], session ? { session } : undefined);
+                    await (0, galaService_1.recordGalaTransaction)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        accountType: galaType,
+                        idempotencyKey: data.idempotencyKey ? `GALA:MILK_PAY:${data.idempotencyKey}` : undefined,
+                        transactionType: 'SUPPLIER_OUT',
+                        direction: 'OUT',
+                        amount: paidAmount,
+                        referenceType: 'MILK_PROCUREMENT',
+                        referenceId: String(created._id),
+                        reason: `Milk collection: ${supplier.name}`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+                return { entry: created, duplicatePrevented: false };
+            });
+        }
+        catch (dupErr) {
+            if (dupErr?.code === 11000 && data.idempotencyKey) {
+                const existing = await models_1.MilkCollection.findOne({
                     organizationId: req.scope.organizationId,
-                    locationType: loc.locationType,
-                    plantId: loc.plantId,
-                    shopId: loc.shopId,
-                    accountType: galaType,
-                    transactionType: 'SUPPLIER_OUT',
-                    direction: 'OUT',
-                    amount: paidAmount,
-                    referenceType: 'MILK_PROCUREMENT',
-                    referenceId: String(created._id),
-                    reason: `Milk collection: ${supplier.name}`,
-                    createdBy: req.user.id,
-                }, session);
+                    idempotencyKey: data.idempotencyKey,
+                }).lean();
+                if (existing) {
+                    return (0, apiResponse_1.sendSuccess)(res, existing, 'Milk collection already recorded', 200);
+                }
             }
-            return created;
-        });
-        return (0, apiResponse_1.sendSuccess)(res, entry, 'Milk collection recorded and tank stock updated', 201);
+            throw dupErr;
+        }
+        return (0, apiResponse_1.sendSuccess)(res, result.entry, result.duplicatePrevented ? 'Milk collection already recorded' : 'Milk collection recorded and tank stock updated', result.duplicatePrevented ? 200 : 201);
     }
     catch (err) {
         next(err);
@@ -1066,7 +1208,7 @@ async function updateMilkCollection(req, res, next) {
             if (oldAcceptedQty > 0 && newAcceptedQty > 0 && oldTankProductId && newTankProductId && oldTankProductId !== newTankProductId) {
                 const oldStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, oldTankProductId, session, true);
                 if (oldStats.availableMilkLitres < oldAcceptedQty - 1e-6) {
-                    throw new apiResponse_1.AppError(`Purane tank product me se ${oldAcceptedQty} L transfer nahi kar sakte (Available: ${oldStats.availableMilkLitres} L).`, 400, 'INSUFFICIENT_MILK_STOCK');
+                    throw new apiResponse_1.AppError(`Cannot transfer ${oldAcceptedQty} L from the previous milk tank product (Available: ${oldStats.availableMilkLitres} L).`, 400, 'INSUFFICIENT_MILK_STOCK');
                 }
                 await (0, inventoryService_1.deductStockFEFO)({
                     organizationId: req.scope.organizationId,
@@ -1122,7 +1264,7 @@ async function updateMilkCollection(req, res, next) {
                         const needRemove = Math.abs(qtyDelta);
                         const tankStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, milkProduct._id, session, true);
                         if (tankStats.availableMilkLitres < needRemove - 1e-6) {
-                            throw new apiResponse_1.AppError(`Itna doodh (${needRemove} L) kam nahi kar sakte kyunki tank me abhi sirf ${tankStats.availableMilkLitres} L available hai.`, 400, 'INSUFFICIENT_MILK_STOCK');
+                            throw new apiResponse_1.AppError(`Cannot reduce milk by ${needRemove} L because only ${tankStats.availableMilkLitres} L is currently available in the tank.`, 400, 'INSUFFICIENT_MILK_STOCK');
                         }
                         await (0, inventoryService_1.deductStockFEFO)({
                             organizationId: req.scope.organizationId,
@@ -1200,6 +1342,8 @@ async function updateMilkCollection(req, res, next) {
             }
             const beforeData = {
                 supplierId: oldEntry.supplierId,
+                collectionDate: oldEntry.collectionDate,
+                shift: oldEntry.shift,
                 quantityLitres: oldEntry.quantityLitres,
                 fatPercent: oldEntry.fatPercent,
                 ratePerLitre: oldEntry.ratePerLitre,
@@ -1212,6 +1356,9 @@ async function updateMilkCollection(req, res, next) {
             oldEntry.milkProductId = milkProduct?._id || oldEntry.milkProductId;
             if (data.shift)
                 oldEntry.shift = data.shift;
+            if (data.collectionDate !== undefined) {
+                oldEntry.collectionDate = resolveAdminCollectionDate(data.collectionDate, data.shift || oldEntry.shift, req.user.role, oldEntry.collectionDate);
+            }
             oldEntry.milkType = nextMilkType;
             oldEntry.quantityLitres = nextQty;
             oldEntry.fatPercent = nextFat;
@@ -1242,6 +1389,8 @@ async function updateMilkCollection(req, res, next) {
                 beforeData,
                 afterData: {
                     supplierId: oldEntry.supplierId,
+                    collectionDate: oldEntry.collectionDate,
+                    shift: oldEntry.shift,
                     quantityLitres: oldEntry.quantityLitres,
                     fatPercent: oldEntry.fatPercent,
                     ratePerLitre: oldEntry.ratePerLitre,
@@ -1276,7 +1425,7 @@ async function deleteMilkCollection(req, res, next) {
                 if (milkProduct) {
                     const tankStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, milkProduct._id, session, true);
                     if (tankStats.availableMilkLitres < entry.quantityLitres - 1e-6) {
-                        throw new apiResponse_1.AppError(`Is doodh ki entry (${entry.quantityLitres} L) ko delete nahi kar sakte kyunki iska doodh production ya sale me use ho chuka hai (Available tank: ${tankStats.availableMilkLitres} L).`, 400, 'INSUFFICIENT_MILK_STOCK');
+                        throw new apiResponse_1.AppError(`Cannot delete this milk entry (${entry.quantityLitres} L) because its milk has already been used in production or sales (Available tank stock: ${tankStats.availableMilkLitres} L).`, 400, 'INSUFFICIENT_MILK_STOCK');
                     }
                     await (0, inventoryService_1.deductStockFEFO)({
                         organizationId: req.scope.organizationId,
@@ -1400,6 +1549,7 @@ async function listProductions(req, res, next) {
             : [[], []];
         const batchMap = new Map(batches.map((b) => [String(b.productionId), b]));
         const saleByBatchMap = new Map(batchSalesAgg.map((s) => [`${String(s._id.productId)}:${s._id.batchNumber}`, s]));
+        const isPlantStaff = req.user.role === constants_1.ROLES.PLANT_STAFF;
         const enrichedRows = rows.map((r) => {
             const pDoc = r.productId;
             const shopRef = r.shopId?._id || r.shopId || null;
@@ -1415,11 +1565,24 @@ async function listProductions(req, res, next) {
                     ? Number((totalCost / outputQty).toFixed(2))
                     : 0;
             const milkPerUnit = inputMilk > 0 && outputQty > 0 ? Number((inputMilk / outputQty).toFixed(2)) : 0;
+            const bInfo = batchMap.get(String(r._id));
+            const remainingQuantity = bInfo ? Number(bInfo.remainingQuantity.toFixed(2)) : outputQty;
+            if (isPlantStaff) {
+                const safeProd = pDoc && typeof pDoc === 'object'
+                    ? { _id: pDoc._id, name: pDoc.name, sku: pDoc.sku, unit: pDoc.unit, purchasePrice: pDoc.purchasePrice }
+                    : pDoc;
+                const { expectedSellingPrice: _esp, ...safeRow } = r;
+                return {
+                    ...safeRow,
+                    productId: safeProd,
+                    costPerUnit,
+                    milkPerUnit,
+                    remainingQuantity,
+                };
+            }
             const expectedProfitPerUnit = Number((sellingPrice - costPerUnit).toFixed(2));
             const expectedTotalProfit = Number(((sellingPrice - costPerUnit) * outputQty).toFixed(2));
             const expectedMarginPercent = sellingPrice > 0 ? Number((((sellingPrice - costPerUnit) / sellingPrice) * 100).toFixed(1)) : 0;
-            const bInfo = batchMap.get(String(r._id));
-            const remainingQuantity = bInfo ? Number(bInfo.remainingQuantity.toFixed(2)) : outputQty;
             const saleStats = pDoc && pDoc._id ? saleByBatchMap.get(`${String(pDoc._id)}:${r.batchNumber}`) : null;
             const soldQty = Number((saleStats?.soldQty || 0).toFixed(2));
             const soldRevenue = Number((saleStats?.soldRevenue || 0).toFixed(2));
@@ -1498,10 +1661,10 @@ async function createProductionBatch(req, res, next) {
                 }
                 const tankStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, milkProduct._id, session, true);
                 if (tankStats.availableMilkLitres <= 0) {
-                    throw new apiResponse_1.AppError('Tank me abhi doodh available nahi hai (0 L). Pehle Milk Procurement se kisan ka doodh entry karein.', 400, 'INSUFFICIENT_MILK_STOCK');
+                    throw new apiResponse_1.AppError('No milk is currently available in the tank (0 L). Please record farmer milk procurement first.', 400, 'INSUFFICIENT_MILK_STOCK');
                 }
                 if (tankStats.availableMilkLitres < data.inputMilkLitres - 1e-6) {
-                    throw new apiResponse_1.AppError(`Tank me itna doodh available nahi hai! Available: ${tankStats.availableMilkLitres} L, Required: ${data.inputMilkLitres} L.`, 400, 'INSUFFICIENT_MILK_STOCK');
+                    throw new apiResponse_1.AppError(`Insufficient milk in tank! Available: ${tankStats.availableMilkLitres} L, Required: ${data.inputMilkLitres} L.`, 400, 'INSUFFICIENT_MILK_STOCK');
                 }
                 usedMilkProductId = milkProduct._id;
                 const milkAllocs = await (0, inventoryService_1.deductStockFEFO)({

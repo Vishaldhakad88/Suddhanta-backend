@@ -39,7 +39,9 @@ const constants_1 = require("../utils/constants");
 const deliveryAssignmentSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
     orderId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Order', required: true },
-    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', required: true },
+    locationType: { type: String, enum: ['SHOP', 'PLANT'], default: 'SHOP' },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
     deliveryBoyId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', required: true },
     assignedBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', required: true },
     status: { type: String, enum: Object.values(constants_1.DELIVERY_STATUS), default: constants_1.DELIVERY_STATUS.ASSIGNED },

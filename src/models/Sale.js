@@ -37,7 +37,9 @@ exports.Sale = void 0;
 const mongoose_1 = __importStar(require("mongoose"));
 const saleSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
-    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', required: true },
+    locationType: { type: String, enum: ['SHOP', 'PLANT'], default: 'SHOP' },
+    shopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', default: null },
+    plantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', default: null },
     invoiceNumber: { type: String, required: true, uppercase: true, trim: true },
     idempotencyKey: { type: String, default: undefined },
     customerId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Customer', default: null },
@@ -60,7 +62,8 @@ const saleSchema = new mongoose_1.Schema({
     cancelledAt: { type: Date, default: null },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'sales' });
-saleSchema.index({ organizationId: 1, shopId: 1, invoiceNumber: 1 }, { unique: true });
-saleSchema.index({ shopId: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
+saleSchema.index({ organizationId: 1, locationType: 1, shopId: 1, plantId: 1, invoiceNumber: 1 }, { unique: true });
+saleSchema.index({ organizationId: 1, locationType: 1, shopId: 1, plantId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 saleSchema.index({ shopId: 1, createdAt: -1 });
+saleSchema.index({ plantId: 1, createdAt: -1 });
 exports.Sale = mongoose_1.default.model('Sale', saleSchema);

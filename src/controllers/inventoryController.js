@@ -71,13 +71,20 @@ async function listInventory(req, res, next) {
         }
         if (req.query.productId)
             filter.productId = req.query.productId;
+        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
+        const productFields = isShopRole
+            ? 'name sku unit minStock defaultSellingPrice categoryId'
+            : 'name sku unit minStock defaultSellingPrice purchasePrice categoryId';
         const items = await models_1.Inventory.find(filter)
-            .populate('productId', 'name sku unit minStock defaultSellingPrice purchasePrice categoryId')
+            .populate('productId', productFields)
             .populate('plantId', 'name code')
             .populate('shopId', 'name code')
             .sort({ expiryDate: 1, updatedAt: -1 })
             .lean();
-        return (0, apiResponse_1.sendSuccess)(res, items);
+        const sanitizedItems = isShopRole
+            ? items.map(({ costPrice, ...rest }) => rest)
+            : items;
+        return (0, apiResponse_1.sendSuccess)(res, sanitizedItems);
     }
     catch (err) {
         next(err);

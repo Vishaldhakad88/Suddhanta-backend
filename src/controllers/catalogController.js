@@ -141,6 +141,7 @@ async function listProducts(req, res, next) {
         ]);
         const shopIdForPrice = req.user?.shopId || req.query.shopId || null;
         const isPublicOrCustomer = !req.user || req.user.role === constants_1.ROLES.CUSTOMER;
+        const isPlantStaff = req.user?.role === constants_1.ROLES.PLANT_STAFF;
         let makingCostMap = new Map();
         if (!isPublicOrCustomer && products.length > 0) {
             const productIds = products.map((p) => p._id);
@@ -174,6 +175,16 @@ async function listProducts(req, res, next) {
             const makingCostPerUnit = prodCost?.makingCostPerUnit ? Number(prodCost.makingCostPerUnit.toFixed(2)) : null;
             const resolvedPurchasePrice = makingCostPerUnit && makingCostPerUnit > 0 ? makingCostPerUnit : p.purchasePrice;
             const costSource = makingCostPerUnit && makingCostPerUnit > 0 ? 'MAKING_COST' : resolvedPurchasePrice > 0 ? 'MANUAL' : 'PENDING';
+            if (isPlantStaff) {
+                const { defaultSellingPrice: _dsp, shopPrices: _sp, ...staffProd } = p;
+                return {
+                    ...staffProd,
+                    purchasePrice: resolvedPurchasePrice,
+                    makingCostPerUnit,
+                    lastProductionDate: prodCost?.lastProductionDate || null,
+                    costSource,
+                };
+            }
             return {
                 ...p,
                 purchasePrice: resolvedPurchasePrice,
@@ -212,6 +223,7 @@ async function getProductById(req, res, next) {
             return next(new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND'));
         const shopIdForPrice = req.user?.shopId || req.query.shopId || null;
         const isPublicOrCustomer = !req.user || req.user.role === constants_1.ROLES.CUSTOMER;
+        const isPlantStaff = req.user?.role === constants_1.ROLES.PLANT_STAFF;
         const related = await models_1.Product.find({
             organizationId: orgId,
             categoryId: product.categoryId?._id || product.categoryId,

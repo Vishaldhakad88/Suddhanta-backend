@@ -11,10 +11,22 @@ const models_1 = require("../models");
 const jwt_1 = require("../utils/jwt");
 const constants_1 = require("../utils/constants");
 let io = null;
+const allowedOrigins = [
+    env_1.env.clientUrl,
+    'https://suddhanta.vercel.app',
+    'http://localhost:5173',
+].filter(Boolean);
+function isOriginAllowed(origin) {
+    if (!origin)
+        return true;
+    if (allowedOrigins.includes(origin))
+        return true;
+    return /^https:\/\/suddhanta(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(origin);
+}
 function initSocketIO(server) {
     io = new socket_io_1.Server(server, {
         cors: {
-            origin: env_1.env.clientUrl,
+            origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
             credentials: true,
         },
     });
@@ -29,14 +41,29 @@ function initSocketIO(server) {
             if (!user || user.isDeleted || !user.isActive) {
                 return next(new Error('Account inactive'));
             }
-            if (user.shopId) {
-                const shop = await models_1.Shop.findById(user.shopId).select('isActive isDeleted').lean();
+            let effectiveRole = user.role;
+            let effectivePlantId = user.plantId ? String(user.plantId) : null;
+            let effectiveShopId = user.shopId ? String(user.shopId) : null;
+            if (user.role === constants_1.ROLES.SUPER_ADMIN && payload.actingRole) {
+                if (payload.actingRole === constants_1.ROLES.PLANT_ADMIN && payload.plantId) {
+                    effectiveRole = constants_1.ROLES.PLANT_ADMIN;
+                    effectivePlantId = String(payload.plantId);
+                    effectiveShopId = null;
+                }
+                else if (payload.actingRole === constants_1.ROLES.SHOP_ADMIN && payload.shopId) {
+                    effectiveRole = constants_1.ROLES.SHOP_ADMIN;
+                    effectiveShopId = String(payload.shopId);
+                    effectivePlantId = null;
+                }
+            }
+            if (effectiveShopId) {
+                const shop = await models_1.Shop.findById(effectiveShopId).select('isActive isDeleted').lean();
                 if (!shop || shop.isDeleted || !shop.isActive) {
                     return next(new Error('Shop deactivated'));
                 }
             }
-            if (user.plantId) {
-                const plant = await models_1.Plant.findById(user.plantId).select('isActive isDeleted').lean();
+            if (effectivePlantId) {
+                const plant = await models_1.Plant.findById(effectivePlantId).select('isActive isDeleted').lean();
                 if (!plant || plant.isDeleted || !plant.isActive) {
                     return next(new Error('Plant deactivated'));
                 }
@@ -44,9 +71,10 @@ function initSocketIO(server) {
             socket.data.user = {
                 sub: String(user._id),
                 organizationId: String(user.organizationId),
-                role: user.role,
-                plantId: user.plantId ? String(user.plantId) : null,
-                shopId: user.shopId ? String(user.shopId) : null,
+                role: effectiveRole,
+                isSuperAdmin: user.role === constants_1.ROLES.SUPER_ADMIN,
+                plantId: effectivePlantId,
+                shopId: effectiveShopId,
             };
             next();
         }
@@ -57,7 +85,7 @@ function initSocketIO(server) {
     io.on('connection', (socket) => {
         const user = socket.data.user;
         socket.join(`user:${user.sub}`);
-        if (user.role === constants_1.ROLES.SUPER_ADMIN) {
+        if (user.role === constants_1.ROLES.SUPER_ADMIN || user.isSuperAdmin) {
             socket.join(`org:${user.organizationId}:admins`);
         }
         if (user.plantId) {

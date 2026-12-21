@@ -168,10 +168,13 @@ async function deductStockFEFO(input, session) {
     return allocations;
 }
 async function reserveStockFEFO(params, session) {
+    const locationType = params.locationType || (params.plantId ? 'PLANT' : 'SHOP');
+    const locMatch = locationType === 'PLANT'
+        ? { locationType: 'PLANT', plantId: new mongoose_1.default.Types.ObjectId(params.plantId), shopId: null }
+        : { locationType: 'SHOP', shopId: new mongoose_1.default.Types.ObjectId(params.shopId), plantId: null };
     const rawBatches = await models_1.Inventory.find({
         organizationId: new mongoose_1.default.Types.ObjectId(params.organizationId),
-        locationType: 'SHOP',
-        shopId: new mongoose_1.default.Types.ObjectId(params.shopId),
+        ...locMatch,
         productId: new mongoose_1.default.Types.ObjectId(params.productId),
         $expr: { $gt: [{ $subtract: ['$quantityOnHand', '$quantityReserved'] }, 0] },
     })
@@ -181,7 +184,8 @@ async function reserveStockFEFO(params, session) {
     const totalAvailable = batches.reduce((sum, b) => sum + Math.max(0, b.quantityOnHand - b.quantityReserved), 0);
     if (totalAvailable < params.quantity - 1e-6) {
         const product = await models_1.Product.findById(params.productId).lean();
-        throw new apiResponse_1.AppError(`Insufficient shop stock to reserve ${product?.name || 'product'}. Available: ${totalAvailable}, Required: ${params.quantity}`, 400, 'INSUFFICIENT_STOCK');
+        const locLabel = locationType === 'PLANT' ? 'plant' : 'shop';
+        throw new apiResponse_1.AppError(`Insufficient ${locLabel} stock to reserve ${product?.name || 'product'}. Available: ${totalAvailable}, Required: ${params.quantity}`, 400, 'INSUFFICIENT_STOCK');
     }
     let remaining = params.quantity;
     for (const batch of batches) {
@@ -201,7 +205,9 @@ async function reserveStockFEFO(params, session) {
         await models_1.InventoryReservation.create([
             {
                 organizationId: params.organizationId,
-                shopId: params.shopId,
+                locationType,
+                shopId: locationType === 'SHOP' ? params.shopId : null,
+                plantId: locationType === 'PLANT' ? params.plantId : null,
                 orderId: params.orderId,
                 productId: params.productId,
                 inventoryId: batch._id,
@@ -214,8 +220,9 @@ async function reserveStockFEFO(params, session) {
         await models_1.StockMovement.create([
             {
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: params.shopId,
+                locationType,
+                shopId: locationType === 'SHOP' ? params.shopId : null,
+                plantId: locationType === 'PLANT' ? params.plantId : null,
                 productId: params.productId,
                 batchNumber: batch.batchNumber,
                 movementType: 'RESERVE',
@@ -243,11 +250,13 @@ async function releaseOrderReservations(params, session) {
         }
         resv.status = 'RELEASED';
         await resv.save(session ? { session } : undefined);
+        const resvLocType = resv.locationType || (resv.plantId ? 'PLANT' : 'SHOP');
         await models_1.StockMovement.create([
             {
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: resv.shopId,
+                locationType: resvLocType,
+                shopId: resvLocType === 'SHOP' ? resv.shopId : null,
+                plantId: resvLocType === 'PLANT' ? resv.plantId : null,
                 productId: resv.productId,
                 batchNumber: resv.batchNumber,
                 movementType: 'RELEASE',
@@ -281,10 +290,12 @@ async function commitOrderReservations(params, session) {
         if (!updated) {
             throw new apiResponse_1.AppError('Failed to commit reserved stock for order', 409, 'RESERVATION_COMMIT_ERROR');
         }
+        const resvLocType = resv.locationType || (resv.plantId ? 'PLANT' : 'SHOP');
         await models_1.ProductionBatch.findOneAndUpdate({
             organizationId: params.organizationId,
-            locationType: 'SHOP',
-            shopId: resv.shopId,
+            locationType: resvLocType,
+            shopId: resvLocType === 'SHOP' ? resv.shopId : null,
+            plantId: resvLocType === 'PLANT' ? resv.plantId : null,
             productId: resv.productId,
             batchNumber: resv.batchNumber,
             remainingQuantity: { $gte: resv.quantity },
@@ -298,8 +309,9 @@ async function commitOrderReservations(params, session) {
         await models_1.StockMovement.create([
             {
                 organizationId: params.organizationId,
-                locationType: 'SHOP',
-                shopId: resv.shopId,
+                locationType: resvLocType,
+                shopId: resvLocType === 'SHOP' ? resv.shopId : null,
+                plantId: resvLocType === 'PLANT' ? resv.plantId : null,
                 productId: resv.productId,
                 batchNumber: resv.batchNumber,
                 movementType: 'ORDER_COMMIT',
