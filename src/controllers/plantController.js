@@ -650,6 +650,9 @@ async function createSupplier(req, res, next) {
         return (0, apiResponse_1.sendSuccess)(res, created, 'Supplier created', 201);
     }
     catch (err) {
+        if (err && err.code === 11000) {
+            return next(new apiResponse_1.AppError('A farmer or supplier is already registered with this mobile number or ID.', 409, 'DUPLICATE_SUPPLIER_PHONE'));
+        }
         next(err);
     }
 }
@@ -717,6 +720,9 @@ async function updateSupplier(req, res, next) {
         return (0, apiResponse_1.sendSuccess)(res, supplier, 'Farmer / Supplier updated');
     }
     catch (err) {
+        if (err && err.code === 11000) {
+            return next(new apiResponse_1.AppError('A farmer or supplier is already registered with this mobile number or ID.', 409, 'DUPLICATE_SUPPLIER_PHONE'));
+        }
         next(err);
     }
 }
