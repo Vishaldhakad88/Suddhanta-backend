@@ -51,6 +51,7 @@ const invoiceSchema = new mongoose_1.Schema({
     },
     itemsSnapshot: { type: mongoose_1.Schema.Types.Mixed, default: [] },
     subtotal: { type: Number, required: true },
+    deliveryCharge: { type: Number, default: 0 },
     taxAmount: { type: Number, default: 0 },
     discountAmount: { type: Number, default: 0 },
     totalAmount: { type: Number, required: true },

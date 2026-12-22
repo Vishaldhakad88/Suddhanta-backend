@@ -20,6 +20,9 @@ function getTransporter() {
             host: env_1.env.smtpHost,
             port: env_1.env.smtpPort,
             secure: env_1.env.smtpSecure,
+            connectionTimeout: 10000,
+            greetingTimeout: 10000,
+            socketTimeout: 15000,
             auth: {
                 user: env_1.env.smtpUser,
                 pass: env_1.env.smtpPass,

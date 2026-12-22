@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.farmerPaymentSchema = exports.milkRatesSchema = exports.purchaseSchema = exports.productionSchema = exports.updateMilkCollectionSchema = exports.milkCollectionSchema = exports.supplierSchema = void 0;
+exports.farmerPaymentSchema = exports.milkRatesSchema = exports.purchaseSchema = exports.updateProductionSchema = exports.productionSchema = exports.updateMilkCollectionSchema = exports.milkCollectionSchema = exports.supplierSchema = void 0;
 exports.getPlantDashboard = getPlantDashboard;
 exports.getMilkFatRates = getMilkFatRates;
 exports.updateMilkFatRates = updateMilkFatRates;
@@ -20,6 +20,8 @@ exports.updateMilkCollection = updateMilkCollection;
 exports.deleteMilkCollection = deleteMilkCollection;
 exports.listProductions = listProductions;
 exports.createProductionBatch = createProductionBatch;
+exports.updateProductionBatch = updateProductionBatch;
+exports.deleteProductionBatch = deleteProductionBatch;
 exports.listPurchases = listPurchases;
 exports.createPurchase = createPurchase;
 const mongoose_1 = __importDefault(require("mongoose"));
@@ -117,9 +119,15 @@ exports.productionSchema = zod_1.z.object({
         .default([]),
     outputQuantity: zod_1.z.coerce.number().positive(),
     wastageQuantity: zod_1.z.coerce.number().min(0).default(0),
+    fatPercent: zod_1.z.preprocess((v) => (v === '' || v === null || v === undefined ? null : v), zod_1.z.coerce.number().min(0).max(100).nullable().optional()),
+    snfPercent: zod_1.z.preprocess((v) => (v === '' || v === null || v === undefined ? null : v), zod_1.z.coerce.number().min(0).max(100).nullable().optional()),
+    clrReading: zod_1.z.preprocess((v) => (v === '' || v === null || v === undefined ? null : v), zod_1.z.coerce.number().min(0).max(100).nullable().optional()),
     productionCost: zod_1.z.coerce.number().min(0).default(0),
     notes: zod_1.z.string().optional().default(''),
 });
+exports.updateProductionSchema = exports.productionSchema
+    .omit({ locationType: true, plantId: true, shopId: true, inputMaterials: true, productionDate: true })
+    .partial();
 exports.purchaseSchema = zod_1.z.object({
     locationType: zod_1.z.enum(['PLANT', 'SHOP']).optional(),
     plantId: zod_1.z.string().nullable().optional(),
@@ -1351,7 +1359,9 @@ async function updateMilkCollection(req, res, next) {
                     ? computedRatePerLitre
                     : oldEntry.ratePerLitre);
             const nextTotalAmount = nextQuality === 'REJECTED' ? 0 : Number((nextQty * nextRatePerLitre).toFixed(2));
-            const oldPaidFallback = oldEntry.paidAmount !== undefined && oldEntry.paidAmount !== null ? oldEntry.paidAmount : nextTotalAmount;
+            const oldPaidFallback = oldEntry.qualityStatus === 'REJECTED'
+                ? nextTotalAmount
+                : (oldEntry.paidAmount !== undefined && oldEntry.paidAmount !== null ? oldEntry.paidAmount : nextTotalAmount);
             const nextPaidAmount = nextQuality === 'REJECTED' || nextPaymentMethod === 'CREDIT'
                 ? 0
                 : Math.min(nextTotalAmount, data.paidAmount !== undefined ? Number(data.paidAmount) : (oldEntry.paymentMethod === 'CREDIT' ? nextTotalAmount : Math.min(nextTotalAmount, oldPaidFallback)));
@@ -1696,6 +1706,7 @@ async function listProductions(req, res, next) {
                             organizationId: new mongoose_1.default.Types.ObjectId(req.scope.organizationId),
                             batchNumber: { $in: batchNumbers },
                             ...(filter.shopId ? { shopId: new mongoose_1.default.Types.ObjectId(filter.shopId) } : {}),
+                            ...(filter.plantId && !filter.shopId ? { plantId: new mongoose_1.default.Types.ObjectId(filter.plantId) } : {}),
                         },
                     },
                     { $lookup: { from: 'sales', localField: 'saleId', foreignField: '_id', as: 'sale' } },
@@ -1827,7 +1838,8 @@ async function createProductionBatch(req, res, next) {
             if (Number.isNaN(expiryDate.getTime())) {
                 throw new apiResponse_1.AppError('Invalid expiryDate', 400, 'INVALID_DATE');
             }
-            const batchNumber = (data.batchNumber || `${product.sku}-${prodDate.toISOString().slice(2, 10).replace(/-/g, '')}-${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 89)}`).toUpperCase();
+            const cleanBatchInput = data.batchNumber ? String(data.batchNumber).trim() : '';
+            const batchNumber = (cleanBatchInput || `${product.sku}-${prodDate.toISOString().slice(2, 10).replace(/-/g, '')}-${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 89)}`).toUpperCase();
             const dupBatch = await models_1.Production.findOne({
                 organizationId: req.scope.organizationId,
                 locationType: loc.locationType,
@@ -1910,6 +1922,9 @@ async function createProductionBatch(req, res, next) {
                     }, session);
                 }
             }
+            const fatPercent = data.fatPercent !== undefined && data.fatPercent !== null ? Number(Number(data.fatPercent).toFixed(2)) : null;
+            const snfPercent = data.snfPercent !== undefined && data.snfPercent !== null ? Number(Number(data.snfPercent).toFixed(2)) : null;
+            const clrReading = data.clrReading !== undefined && data.clrReading !== null ? Number(Number(data.clrReading).toFixed(2)) : null;
             const [production] = await models_1.Production.create([
                 {
                     _id: productionObjectId,
@@ -1929,6 +1944,9 @@ async function createProductionBatch(req, res, next) {
                     inputMaterials: data.inputMaterials || [],
                     outputQuantity: data.outputQuantity,
                     wastageQuantity: data.wastageQuantity || 0,
+                    fatPercent,
+                    snfPercent,
+                    clrReading,
                     productionCost: finalProductionCost,
                     costPerUnit,
                     expectedSellingPrice,
@@ -1951,6 +1969,9 @@ async function createProductionBatch(req, res, next) {
                     initialQuantity: data.outputQuantity,
                     remainingQuantity: data.outputQuantity,
                     costPerUnit,
+                    fatPercent,
+                    snfPercent,
+                    clrReading,
                     status: 'ACTIVE',
                 },
             ], session ? { session } : undefined);
@@ -1983,11 +2004,489 @@ async function createProductionBatch(req, res, next) {
                 action: 'CREATE_PRODUCTION',
                 entityType: 'Production',
                 entityId: String(production._id),
-                afterData: { locationType: loc.locationType, batchNumber, productId: product._id, inputMilkLitres: data.inputMilkLitres, outputQuantity: data.outputQuantity },
+                afterData: { locationType: loc.locationType, batchNumber, productId: product._id, inputMilkLitres: data.inputMilkLitres, outputQuantity: data.outputQuantity, fatPercent, snfPercent, clrReading },
             }, session);
             return { production, batch };
         });
+        const isStaffCaller = req.user.role === constants_1.ROLES.PLANT_STAFF || req.user.role === constants_1.ROLES.SHOP_STAFF;
+        if (isStaffCaller) {
+            const pObj = result.production?.toObject ? result.production.toObject() : { ...result.production };
+            const bObj = result.batch?.toObject ? result.batch.toObject() : { ...result.batch };
+            const { expectedSellingPrice: _esp, productionCost: _pc, costPerUnit: _cpu, milkCostPerLitre: _mcpl, milkCost: _mc, otherCost: _oc, inputMaterials: rawMats, ...safeProd } = pObj;
+            const { costPerUnit: _bcpu, ...safeBatch } = bObj;
+            const safeMats = Array.isArray(rawMats) ? rawMats.map(({ cost: _c, ...rest }) => rest) : [];
+            return (0, apiResponse_1.sendSuccess)(res, { production: { ...safeProd, inputMaterials: safeMats }, batch: safeBatch }, 'Production batch completed and stock added', 201);
+        }
         return (0, apiResponse_1.sendSuccess)(res, result, 'Production batch completed and stock added', 201);
+    }
+    catch (err) {
+        next(err);
+    }
+}
+function buildScopedProductionFilter(req) {
+    const filter = {
+        _id: req.params.id,
+        organizationId: req.scope.organizationId,
+    };
+    if (req.user.role === constants_1.ROLES.PLANT_ADMIN) {
+        filter.plantId = req.scope.plantId;
+        filter.shopId = null;
+    }
+    else if (req.user.role === constants_1.ROLES.SHOP_ADMIN) {
+        filter.shopId = req.scope.shopId;
+    }
+    return filter;
+}
+async function updateProductionBatch(req, res, next) {
+    try {
+        const data = req.body;
+        const filter = buildScopedProductionFilter(req);
+        const updated = await (0, transaction_1.runInTransaction)(async (session) => {
+            const prod = await models_1.Production.findOne(filter).session(session || null);
+            if (!prod) {
+                throw new apiResponse_1.AppError('Production batch not found', 404, 'PRODUCTION_NOT_FOUND');
+            }
+            const loc = {
+                locationType: prod.locationType || (prod.shopId ? 'SHOP' : 'PLANT'),
+                plantId: prod.plantId ? String(prod.plantId) : null,
+                shopId: prod.shopId ? String(prod.shopId) : null,
+            };
+            const oldProductId = String(prod.productId);
+            const oldBatchNumber = prod.batchNumber;
+            const oldOutput = Number(prod.outputQuantity || 0);
+            const oldMilkLitres = Number(prod.inputMilkLitres || 0);
+
+            const nextProductId = data.productId ? String(data.productId) : oldProductId;
+            const nextBatchNumber = data.batchNumber ? data.batchNumber.toUpperCase().trim() : oldBatchNumber;
+            const nextOutput = data.outputQuantity !== undefined ? Number(data.outputQuantity) : oldOutput;
+            const nextMilkLitres = data.inputMilkLitres !== undefined ? Number(data.inputMilkLitres) : oldMilkLitres;
+            const nextWastage = data.wastageQuantity !== undefined ? Number(data.wastageQuantity) : Number(prod.wastageQuantity || 0);
+            const nextOtherCost = data.otherCost !== undefined ? Number(Number(data.otherCost).toFixed(2)) : Number(prod.otherCost || 0);
+
+            const nextProduct = await models_1.Product.findOne({
+                _id: nextProductId,
+                organizationId: req.scope.organizationId,
+                isDeleted: false,
+            }).session(session || null);
+            if (!nextProduct) {
+                throw new apiResponse_1.AppError('Product not found', 404, 'PRODUCT_NOT_FOUND');
+            }
+            if (nextMilkLitres <= 0 && (!Array.isArray(prod.inputMaterials) || prod.inputMaterials.length === 0)) {
+                throw new apiResponse_1.AppError('Input milk litres must be greater than 0', 400, 'MILK_REQUIRED');
+            }
+            const nextExpiryDate = data.expiryDate ? new Date(data.expiryDate) : prod.expiryDate;
+            if (!nextExpiryDate || Number.isNaN(nextExpiryDate.getTime())) {
+                throw new apiResponse_1.AppError('Invalid expiryDate', 400, 'INVALID_DATE');
+            }
+
+            if (nextBatchNumber !== oldBatchNumber) {
+                const dupBatch = await models_1.Production.findOne({
+                    _id: { $ne: prod._id },
+                    organizationId: req.scope.organizationId,
+                    locationType: loc.locationType,
+                    plantId: loc.plantId,
+                    shopId: loc.shopId,
+                    batchNumber: nextBatchNumber,
+                }).session(session || null).lean();
+                if (dupBatch) {
+                    throw new apiResponse_1.AppError(`Batch number "${nextBatchNumber}" already exists at this location`, 409, 'DUPLICATE_BATCH');
+                }
+            }
+
+            const existingBatch = await models_1.ProductionBatch.findOne({ productionId: prod._id }).session(session || null);
+            const existingInv = await models_1.Inventory.findOne({
+                organizationId: req.scope.organizationId,
+                locationType: loc.locationType,
+                plantId: loc.plantId,
+                shopId: loc.shopId,
+                productId: prod.productId,
+                batchNumber: oldBatchNumber,
+            }).session(session || null);
+
+            const invOnHand = existingInv ? Number(existingInv.quantityOnHand || 0) : 0;
+            const invReserved = existingInv ? Number(existingInv.quantityReserved || 0) : 0;
+            const batchRemaining = existingBatch ? Number(existingBatch.remainingQuantity || 0) : invOnHand;
+            const consumedQty = Math.max(0, Number((oldOutput - Math.min(invOnHand, batchRemaining)).toFixed(4)));
+
+            const identityChanged = nextProductId !== oldProductId || nextBatchNumber !== oldBatchNumber;
+            if (identityChanged && (consumedQty > 1e-4 || invReserved > 1e-4)) {
+                throw new apiResponse_1.AppError(`Cannot change product or batch # for "${oldBatchNumber}" because some stock has already been sold, reserved, or transferred.`, 400, 'BATCH_IN_USE');
+            }
+            if (nextOutput < consumedQty + invReserved - 1e-4) {
+                throw new apiResponse_1.AppError(`Output quantity cannot be less than already sold, reserved, or used quantity (${Number((consumedQty + invReserved).toFixed(2))} ${nextProduct.unit}).`, 400, 'OUTPUT_BELOW_CONSUMED');
+            }
+
+            // 1. Sync Farmer Milk Tank delta
+            let usedMilkProductId = prod.milkProductId;
+            let resolvedMilkRate = data.milkCostPerLitre !== undefined ? Number(data.milkCostPerLitre) : Number(prod.milkCostPerLitre || 0);
+            const milkDelta = Number((nextMilkLitres - oldMilkLitres).toFixed(4));
+            if (milkDelta !== 0 || (nextMilkLitres > 0 && !usedMilkProductId)) {
+                const { milkProduct } = await resolveLocationDocAndMilkProduct(req.scope.organizationId, loc, usedMilkProductId ? String(usedMilkProductId) : null, session);
+                if (!milkProduct) {
+                    throw new apiResponse_1.AppError('Loose Milk tank product not found in catalog', 404, 'MILK_PRODUCT_NOT_FOUND');
+                }
+                usedMilkProductId = milkProduct._id;
+                if (milkDelta > 0) {
+                    const tankStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, milkProduct._id, session, true);
+                    if (tankStats.availableMilkLitres < milkDelta - 1e-6) {
+                        throw new apiResponse_1.AppError(`Insufficient milk in tank! Available: ${tankStats.availableMilkLitres} L, Additional required: ${milkDelta} L.`, 400, 'INSUFFICIENT_MILK_STOCK');
+                    }
+                    const milkAllocs = await (0, inventoryService_1.deductStockFEFO)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: String(milkProduct._id),
+                        batchNumber: 'MILK-TANK',
+                        quantity: milkDelta,
+                        movementType: 'PRODUCTION_OUT',
+                        referenceType: 'PRODUCTION_EDIT',
+                        referenceId: String(prod._id),
+                        reason: `Edited production batch ${nextBatchNumber} (+${milkDelta}L milk)`,
+                        createdBy: req.user.id,
+                    }, session);
+                    if (data.milkCostPerLitre === undefined && resolvedMilkRate <= 0) {
+                        const allocQty = milkAllocs.reduce((s, a) => s + a.quantity, 0);
+                        const allocCost = milkAllocs.reduce((s, a) => s + a.quantity * (a.costPrice || 0), 0);
+                        if (allocQty > 0 && allocCost > 0) {
+                            resolvedMilkRate = Number((allocCost / allocQty).toFixed(2));
+                        }
+                        else {
+                            resolvedMilkRate = tankStats.avgMilkRatePerLitre || milkProduct.purchasePrice || 0;
+                        }
+                    }
+                }
+                else if (milkDelta < 0) {
+                    await (0, inventoryService_1.addStock)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: String(milkProduct._id),
+                        batchNumber: 'MILK-TANK',
+                        quantity: Math.abs(milkDelta),
+                        costPrice: resolvedMilkRate,
+                        movementType: 'ADJUSTMENT',
+                        referenceType: 'PRODUCTION_EDIT',
+                        referenceId: String(prod._id),
+                        reason: `Edited production batch ${nextBatchNumber} (${milkDelta}L milk returned to tank)`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+            }
+
+            const milkCost = Number((nextMilkLitres * resolvedMilkRate).toFixed(2));
+            const materialsCost = Number((prod.inputMaterials || []).reduce((s, m) => s + Number(m.cost || 0), 0).toFixed(2));
+            const computedBatchCost = Number((milkCost + nextOtherCost + materialsCost).toFixed(2));
+            const finalProductionCost = data.productionCost !== undefined && data.productionCost > 0
+                ? Number(Number(data.productionCost).toFixed(2))
+                : computedBatchCost;
+            const costPerUnit = nextOutput > 0 ? Number((finalProductionCost / nextOutput).toFixed(2)) : nextProduct.purchasePrice;
+            const expectedSellingPrice = loc.locationType === 'SHOP' && loc.shopId
+                ? (0, models_1.resolveProductPriceForShop)(nextProduct, String(loc.shopId))
+                : nextProduct.defaultSellingPrice;
+
+            const fatPercent = data.fatPercent !== undefined
+                ? (data.fatPercent !== null ? Number(Number(data.fatPercent).toFixed(2)) : null)
+                : (prod.fatPercent ?? null);
+            const snfPercent = data.snfPercent !== undefined
+                ? (data.snfPercent !== null ? Number(Number(data.snfPercent).toFixed(2)) : null)
+                : (prod.snfPercent ?? null);
+            const clrReading = data.clrReading !== undefined
+                ? (data.clrReading !== null ? Number(Number(data.clrReading).toFixed(2)) : null)
+                : (prod.clrReading ?? null);
+
+            // 2. Sync Finished Stock Inventory & ProductionBatch
+            const nextBatchRemaining = Math.max(0, Number((nextOutput - consumedQty).toFixed(4)));
+            if (identityChanged) {
+                if (oldOutput > 0 && invOnHand - invReserved >= oldOutput - 1e-6) {
+                    await (0, inventoryService_1.deductStockFEFO)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: oldProductId,
+                        batchNumber: oldBatchNumber,
+                        quantity: oldOutput,
+                        movementType: 'ADJUSTMENT',
+                        referenceType: 'PRODUCTION_EDIT',
+                        referenceId: String(prod._id),
+                        reason: `Reassigned production batch ${oldBatchNumber} -> ${nextBatchNumber}`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+                await (0, inventoryService_1.addStock)({
+                    organizationId: req.scope.organizationId,
+                    locationType: loc.locationType,
+                    plantId: loc.plantId,
+                    shopId: loc.shopId,
+                    productId: String(nextProduct._id),
+                    batchNumber: nextBatchNumber,
+                    manufacturedDate: prod.productionDate,
+                    expiryDate: nextExpiryDate,
+                    quantity: nextOutput,
+                    costPrice: costPerUnit,
+                    movementType: 'PRODUCTION_IN',
+                    referenceType: 'PRODUCTION_EDIT',
+                    referenceId: String(prod._id),
+                    reason: `Updated production batch ${nextBatchNumber}`,
+                    createdBy: req.user.id,
+                }, session);
+            }
+            else {
+                const outputDelta = Number((nextOutput - oldOutput).toFixed(4));
+                if (outputDelta > 0) {
+                    await (0, inventoryService_1.addStock)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: String(nextProduct._id),
+                        batchNumber: nextBatchNumber,
+                        manufacturedDate: prod.productionDate,
+                        expiryDate: nextExpiryDate,
+                        quantity: outputDelta,
+                        costPrice: costPerUnit,
+                        movementType: 'PRODUCTION_IN',
+                        referenceType: 'PRODUCTION_EDIT',
+                        referenceId: String(prod._id),
+                        reason: `Edited production batch ${nextBatchNumber} (+${outputDelta} output)`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+                else if (outputDelta < 0) {
+                    await (0, inventoryService_1.deductStockFEFO)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: String(nextProduct._id),
+                        batchNumber: nextBatchNumber,
+                        quantity: Math.abs(outputDelta),
+                        movementType: 'ADJUSTMENT',
+                        referenceType: 'PRODUCTION_EDIT',
+                        referenceId: String(prod._id),
+                        reason: `Edited production batch ${nextBatchNumber} (${outputDelta} output)`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+                if (existingInv) {
+                    await models_1.Inventory.updateOne(
+                        { _id: existingInv._id },
+                        { $set: { costPrice: costPerUnit, expiryDate: nextExpiryDate } },
+                        session ? { session } : undefined
+                    );
+                }
+            }
+
+            if (existingBatch) {
+                await models_1.ProductionBatch.updateOne(
+                    { _id: existingBatch._id },
+                    {
+                        $set: {
+                            productId: nextProduct._id,
+                            batchNumber: nextBatchNumber,
+                            expiryDate: nextExpiryDate,
+                            initialQuantity: nextOutput,
+                            remainingQuantity: nextBatchRemaining,
+                            costPerUnit,
+                            fatPercent,
+                            snfPercent,
+                            clrReading,
+                            status: nextBatchRemaining > 0 ? 'ACTIVE' : 'DEPLETED',
+                        },
+                    },
+                    session ? { session } : undefined
+                );
+            }
+
+            if (costPerUnit > 0) {
+                await models_1.Product.updateOne(
+                    { _id: nextProduct._id, organizationId: req.scope.organizationId },
+                    { $set: { purchasePrice: costPerUnit } },
+                    session ? { session } : undefined
+                );
+            }
+
+            const beforeData = {
+                productId: prod.productId,
+                batchNumber: prod.batchNumber,
+                inputMilkLitres: prod.inputMilkLitres,
+                milkCostPerLitre: prod.milkCostPerLitre,
+                otherCost: prod.otherCost,
+                outputQuantity: prod.outputQuantity,
+                wastageQuantity: prod.wastageQuantity,
+                fatPercent: prod.fatPercent,
+                snfPercent: prod.snfPercent,
+                clrReading: prod.clrReading,
+                productionCost: prod.productionCost,
+                expiryDate: prod.expiryDate,
+            };
+
+            prod.productId = nextProduct._id;
+            prod.milkProductId = usedMilkProductId;
+            prod.batchNumber = nextBatchNumber;
+            prod.expiryDate = nextExpiryDate;
+            prod.inputMilkLitres = nextMilkLitres;
+            prod.milkCostPerLitre = resolvedMilkRate;
+            prod.milkCost = milkCost;
+            prod.otherCost = nextOtherCost;
+            prod.outputQuantity = nextOutput;
+            prod.wastageQuantity = nextWastage;
+            prod.fatPercent = fatPercent;
+            prod.snfPercent = snfPercent;
+            prod.clrReading = clrReading;
+            prod.productionCost = finalProductionCost;
+            prod.costPerUnit = costPerUnit;
+            prod.expectedSellingPrice = expectedSellingPrice;
+            if (data.notes !== undefined) {
+                prod.notes = data.notes;
+            }
+            await prod.save(session ? { session } : undefined);
+
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: req.scope.organizationId,
+                actorUserId: req.user.id,
+                actorRole: req.user.role,
+                plantId: loc.plantId,
+                shopId: loc.shopId,
+                action: 'UPDATE_PRODUCTION',
+                entityType: 'Production',
+                entityId: String(prod._id),
+                beforeData,
+                afterData: {
+                    productId: prod.productId,
+                    batchNumber: prod.batchNumber,
+                    inputMilkLitres: prod.inputMilkLitres,
+                    outputQuantity: prod.outputQuantity,
+                    fatPercent: prod.fatPercent,
+                    snfPercent: prod.snfPercent,
+                    clrReading: prod.clrReading,
+                    productionCost: prod.productionCost,
+                },
+            }, session);
+
+            return prod;
+        });
+        return (0, apiResponse_1.sendSuccess)(res, updated, 'Production batch updated & stock synced');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function deleteProductionBatch(req, res, next) {
+    try {
+        const filter = buildScopedProductionFilter(req);
+        await (0, transaction_1.runInTransaction)(async (session) => {
+            const prod = await models_1.Production.findOne(filter).session(session || null);
+            if (!prod) {
+                throw new apiResponse_1.AppError('Production batch not found', 404, 'PRODUCTION_NOT_FOUND');
+            }
+            const loc = {
+                locationType: prod.locationType || (prod.shopId ? 'SHOP' : 'PLANT'),
+                plantId: prod.plantId ? String(prod.plantId) : null,
+                shopId: prod.shopId ? String(prod.shopId) : null,
+            };
+            const product = await models_1.Product.findById(prod.productId).session(session || null).select('name unit').lean();
+            const existingBatch = await models_1.ProductionBatch.findOne({ productionId: prod._id }).session(session || null);
+            const existingInv = await models_1.Inventory.findOne({
+                organizationId: req.scope.organizationId,
+                locationType: loc.locationType,
+                plantId: loc.plantId,
+                shopId: loc.shopId,
+                productId: prod.productId,
+                batchNumber: prod.batchNumber,
+            }).session(session || null);
+
+            const producedQty = Number(prod.outputQuantity || 0);
+            const invAvail = existingInv ? Math.max(0, Number((existingInv.quantityOnHand - existingInv.quantityReserved).toFixed(4))) : 0;
+            const batchRem = existingBatch ? Number(existingBatch.remainingQuantity || 0) : invAvail;
+            const safeRem = Math.min(invAvail, batchRem);
+            if (safeRem < producedQty - 1e-4) {
+                const usedQty = Number(Math.max(0, producedQty - safeRem).toFixed(2));
+                throw new apiResponse_1.AppError(`Cannot delete batch "${prod.batchNumber}" because ${usedQty} ${product?.unit || 'units'} from this batch has already been sold, reserved, or transferred.`, 400, 'BATCH_IN_USE');
+            }
+
+            if (producedQty > 0 && existingInv) {
+                await (0, inventoryService_1.deductStockFEFO)({
+                    organizationId: req.scope.organizationId,
+                    locationType: loc.locationType,
+                    plantId: loc.plantId,
+                    shopId: loc.shopId,
+                    productId: String(prod.productId),
+                    batchNumber: prod.batchNumber,
+                    quantity: producedQty,
+                    movementType: 'ADJUSTMENT',
+                    referenceType: 'PRODUCTION_DELETE',
+                    referenceId: String(prod._id),
+                    reason: `Deleted production batch ${prod.batchNumber}`,
+                    createdBy: req.user.id,
+                }, session);
+            }
+            if (existingBatch) {
+                await models_1.ProductionBatch.deleteOne({ _id: existingBatch._id }, session ? { session } : undefined);
+            }
+
+            if ((prod.inputMilkLitres || 0) > 0) {
+                const { milkProduct } = await resolveLocationDocAndMilkProduct(req.scope.organizationId, loc, prod.milkProductId ? String(prod.milkProductId) : null, session);
+                if (milkProduct) {
+                    await (0, inventoryService_1.addStock)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: String(milkProduct._id),
+                        batchNumber: 'MILK-TANK',
+                        quantity: prod.inputMilkLitres,
+                        costPrice: prod.milkCostPerLitre || 0,
+                        movementType: 'ADJUSTMENT',
+                        referenceType: 'PRODUCTION_DELETE',
+                        referenceId: String(prod._id),
+                        reason: `Restored farmer milk from deleted batch ${prod.batchNumber}`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+            }
+
+            for (const mat of prod.inputMaterials || []) {
+                if (mat.productId && mat.quantity > 0) {
+                    await (0, inventoryService_1.addStock)({
+                        organizationId: req.scope.organizationId,
+                        locationType: loc.locationType,
+                        plantId: loc.plantId,
+                        shopId: loc.shopId,
+                        productId: String(mat.productId),
+                        quantity: mat.quantity,
+                        costPrice: mat.quantity > 0 ? Number(((mat.cost || 0) / mat.quantity).toFixed(2)) : 0,
+                        movementType: 'ADJUSTMENT',
+                        referenceType: 'PRODUCTION_DELETE',
+                        referenceId: String(prod._id),
+                        reason: `Restored material from deleted batch ${prod.batchNumber}`,
+                        createdBy: req.user.id,
+                    }, session);
+                }
+            }
+
+            await models_1.Production.deleteOne({ _id: prod._id }, session ? { session } : undefined);
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: req.scope.organizationId,
+                actorUserId: req.user.id,
+                actorRole: req.user.role,
+                plantId: loc.plantId,
+                shopId: loc.shopId,
+                action: 'DELETE_PRODUCTION',
+                entityType: 'Production',
+                entityId: String(prod._id),
+                beforeData: {
+                    batchNumber: prod.batchNumber,
+                    productId: prod.productId,
+                    inputMilkLitres: prod.inputMilkLitres,
+                    outputQuantity: prod.outputQuantity,
+                    productionCost: prod.productionCost,
+                },
+            }, session);
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Production batch deleted, finished stock reversed, and farmer milk restored to tank');
     }
     catch (err) {
         next(err);

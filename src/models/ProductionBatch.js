@@ -48,6 +48,9 @@ const productionBatchSchema = new mongoose_1.Schema({
     initialQuantity: { type: Number, required: true, min: 0 },
     remainingQuantity: { type: Number, required: true, min: 0 },
     costPerUnit: { type: Number, default: 0, min: 0 },
+    fatPercent: { type: Number, default: null, min: 0, max: 100 },
+    snfPercent: { type: Number, default: null, min: 0, max: 100 },
+    clrReading: { type: Number, default: null, min: 0, max: 100 },
     status: { type: String, enum: ['ACTIVE', 'DEPLETED', 'EXPIRED'], default: 'ACTIVE' },
 }, { timestamps: true, collection: 'productionBatches' });
 productionBatchSchema.index({ organizationId: 1, plantId: 1, shopId: 1, productId: 1, expiryDate: 1 });

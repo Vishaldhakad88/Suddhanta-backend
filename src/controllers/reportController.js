@@ -313,7 +313,7 @@ async function getShopDashboard(req, res, next) {
             ]),
             models_1.Product.find({ organizationId: orgId, isDeleted: false, sectionTag: 'FRESH_MILK' }).select('_id').lean(),
             models_1.Supplier.aggregate([
-                { $match: { organizationId: orgId, shopId, supplierType: 'FARMER' } },
+                { $match: { organizationId: orgId, shopId, supplierType: 'FARMER', isDeleted: { $ne: true } } },
                 { $group: { _id: null, totalDue: { $sum: '$currentPayable' } } },
             ]),
             models_1.SaleItem.aggregate([
@@ -598,6 +598,16 @@ async function exportReportFile(req, res, next) {
         const format = String(req.query.format || 'xlsx').toLowerCase();
         const orgId = new mongoose_1.default.Types.ObjectId(req.scope.organizationId);
         const { start, end } = getDateRange(req.query);
+        const channelFilter = String(req.query.channel || 'ALL').toUpperCase();
+        const includeProducts = req.query.includeProducts !== 'false';
+        const includeBills = req.query.includeBills !== 'false';
+        if (!includeProducts && !includeBills) {
+            return next(new apiResponse_1.AppError('At least one report section (Product Summary or Bills) must be selected', 400, 'EMPTY_EXPORT_SELECTION'));
+        }
+        const productIdFilter = req.query.productId && mongoose_1.default.Types.ObjectId.isValid(String(req.query.productId))
+            ? new mongoose_1.default.Types.ObjectId(String(req.query.productId))
+            : null;
+        const searchStr = String(req.query.search || '').trim();
         const filter = {
             organizationId: orgId,
             status: 'COMPLETED',
@@ -622,10 +632,95 @@ async function exportReportFile(req, res, next) {
             filter.plantId = new mongoose_1.default.Types.ObjectId(exportPlantId);
             orderExportFilter.assignedPlantId = new mongoose_1.default.Types.ObjectId(exportPlantId);
         }
-        const [sales, onlineOrders] = await Promise.all([
-            models_1.Sale.find(filter).populate('shopId', 'name code').populate('plantId', 'name code').sort({ createdAt: -1 }).lean(),
-            models_1.Order.find(orderExportFilter).populate('assignedShopId', 'name code').populate('assignedPlantId', 'name code').populate('customerId', 'name').sort({ createdAt: -1 }).lean(),
+        if (searchStr) {
+            const rx = new RegExp((0, apiResponse_1.escapeRegex)(searchStr), 'i');
+            filter.$or = [{ invoiceNumber: rx }, { customerName: rx }, { customerPhone: rx }];
+            orderExportFilter.$and = [
+                {
+                    $or: [
+                        { orderNumber: rx },
+                        { 'deliveryAddressSnapshot.fullName': rx },
+                        { 'deliveryAddressSnapshot.phone': rx },
+                    ],
+                },
+            ];
+        }
+        if (productIdFilter) {
+            const [matchingSaleIds, matchingOrderIds] = await Promise.all([
+                models_1.SaleItem.distinct('saleId', { organizationId: orgId, productId: productIdFilter, createdAt: { $gte: start, $lte: end } }),
+                models_1.OrderItem.distinct('orderId', { organizationId: orgId, productId: productIdFilter, createdAt: { $gte: start, $lte: end } }),
+            ]);
+            filter._id = { $in: matchingSaleIds };
+            orderExportFilter._id = { $in: matchingOrderIds };
+        }
+        const [sales, onlineOrders, settings, selectedProductDoc, shopDoc, plantDoc] = await Promise.all([
+            channelFilter === 'ONLINE'
+                ? Promise.resolve([])
+                : models_1.Sale.find(filter).populate('shopId', 'name code').populate('plantId', 'name code').sort({ createdAt: -1 }).lean(),
+            channelFilter === 'COUNTER'
+                ? Promise.resolve([])
+                : models_1.Order.find(orderExportFilter).populate('assignedShopId', 'name code').populate('assignedPlantId', 'name code').populate('customerId', 'name').sort({ createdAt: -1 }).lean(),
+            models_1.BusinessSettings.findOne({ organizationId: orgId }).lean(),
+            productIdFilter ? models_1.Product.findById(productIdFilter).select('name unit').lean() : Promise.resolve(null),
+            exportShopId ? models_1.Shop.findById(exportShopId).select('name code').lean() : Promise.resolve(null),
+            exportPlantId ? models_1.Plant.findById(exportPlantId).select('name code').lean() : Promise.resolve(null),
         ]);
+        const saleIds = sales.map((s) => s._id);
+        const orderIds = onlineOrders.map((o) => o._id);
+        const [saleItems, orderItems] = await Promise.all([
+            saleIds.length
+                ? models_1.SaleItem.find({
+                    saleId: { $in: saleIds },
+                    ...(productIdFilter ? { productId: productIdFilter } : {}),
+                }).lean()
+                : Promise.resolve([]),
+            orderIds.length
+                ? models_1.OrderItem.find({
+                    orderId: { $in: orderIds },
+                    ...(productIdFilter ? { productId: productIdFilter } : {}),
+                }).lean()
+                : Promise.resolve([]),
+        ]);
+        const productSummaryMap = new Map();
+        for (const it of saleItems) {
+            const key = String(it.productId || it.productName);
+            const cur = productSummaryMap.get(key) || {
+                productId: key,
+                productName: it.productName,
+                unit: it.unit || '',
+                counterQty: 0,
+                counterAmount: 0,
+                onlineQty: 0,
+                onlineAmount: 0,
+                totalQty: 0,
+                totalAmount: 0,
+            };
+            cur.counterQty = Number((cur.counterQty + Number(it.quantity || 0)).toFixed(2));
+            cur.counterAmount = Number((cur.counterAmount + Number(it.totalAmount || 0)).toFixed(2));
+            cur.totalQty = Number((cur.counterQty + cur.onlineQty).toFixed(2));
+            cur.totalAmount = Number((cur.counterAmount + cur.onlineAmount).toFixed(2));
+            productSummaryMap.set(key, cur);
+        }
+        for (const it of orderItems) {
+            const key = String(it.productId || it.productName);
+            const cur = productSummaryMap.get(key) || {
+                productId: key,
+                productName: it.productName,
+                unit: it.unit || '',
+                counterQty: 0,
+                counterAmount: 0,
+                onlineQty: 0,
+                onlineAmount: 0,
+                totalQty: 0,
+                totalAmount: 0,
+            };
+            cur.onlineQty = Number((cur.onlineQty + Number(it.quantity || 0)).toFixed(2));
+            cur.onlineAmount = Number((cur.onlineAmount + Number(it.totalAmount || 0)).toFixed(2));
+            cur.totalQty = Number((cur.counterQty + cur.onlineQty).toFixed(2));
+            cur.totalAmount = Number((cur.counterAmount + cur.onlineAmount).toFixed(2));
+            productSummaryMap.set(key, cur);
+        }
+        const productSummary = [...productSummaryMap.values()].sort((a, b) => b.totalAmount - a.totalAmount);
         const rowsToExport = [
             ...sales.map((s) => ({
                 createdAt: s.createdAt,
@@ -650,50 +745,198 @@ async function exportReportFile(req, res, next) {
                 credit: 0,
             })),
         ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        const startLabel = new Date(start).toLocaleDateString('en-IN');
+        const endLabel = new Date(end).toLocaleDateString('en-IN');
+        const locationLabel = shopDoc ? `${shopDoc.name} (${shopDoc.code})` : plantDoc ? `${plantDoc.name} (${plantDoc.code})` : 'All Locations';
         if (format === 'pdf') {
+            const totalRevenue = Number(rowsToExport.reduce((s, r) => s + Number(r.total || 0), 0).toFixed(2));
+            const totalPaid = Number(rowsToExport.reduce((s, r) => s + Number(r.paid || 0), 0).toFixed(2));
+            const totalCredit = Number(rowsToExport.reduce((s, r) => s + Number(r.credit || 0), 0).toFixed(2));
             const pdfBuffer = await new Promise((resolve, reject) => {
-                const doc = new pdfkit_1.default({ size: 'A4', margin: 40 });
+                const doc = new pdfkit_1.default({ size: 'A4', margin: 36 });
                 const chunks = [];
                 doc.on('data', (c) => chunks.push(c));
                 doc.on('end', () => resolve(Buffer.concat(chunks)));
                 doc.on('error', reject);
-                doc.fillColor('#166534').fontSize(16).font('Helvetica-Bold').text('SUDDHANTA DAIRY — SALES REPORT (COUNTER + ONLINE)');
-                doc.fillColor('#1F2937').fontSize(9).font('Helvetica').text(`Period: ${start.toLocaleDateString('en-IN')} to ${end.toLocaleDateString('en-IN')}`);
-                doc.moveDown(1);
-                for (const row of rowsToExport) {
-                    doc.text(`${new Date(row.createdAt).toLocaleDateString('en-IN')} | [${row.channel}] ${row.ref} | ${row.shopName} | ${row.customerName} | ${row.method} | Rs.${row.total.toFixed(2)}`);
+                const ensureSpace = (needed = 40) => {
+                    if (doc.y + needed > 790) {
+                        doc.addPage();
+                    }
+                };
+                doc.fillColor('#166534').fontSize(17).font('Helvetica-Bold').text(`${settings?.companyName || 'SUDDHANTA DAIRY'} — SALES REPORT`);
+                doc.fillColor('#475569').fontSize(9).font('Helvetica');
+                if (settings?.gstNumber) {
+                    doc.text(`GSTIN: ${settings.gstNumber}  |  Location: ${locationLabel}`);
+                }
+                else {
+                    doc.text(`Location: ${locationLabel}`);
+                }
+                doc.text(`Period: ${startLabel} to ${endLabel}  |  Channel: ${channelFilter}${selectedProductDoc ? `  |  Product: ${selectedProductDoc.name}` : ''}`);
+                doc.moveDown(0.5);
+                doc.rect(36, doc.y, 523, 36).fill('#F0FDF4');
+                const boxY = doc.y + 7;
+                doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(9);
+                doc.text(`Total Bills: ${rowsToExport.length}`, 46, boxY);
+                doc.text(`Total Sales: Rs.${totalRevenue.toFixed(2)}`, 160, boxY);
+                doc.text(`Paid: Rs.${totalPaid.toFixed(2)}`, 320, boxY);
+                doc.text(`Credit: Rs.${totalCredit.toFixed(2)}`, 450, boxY);
+                doc.y += 46;
+
+                if (includeProducts) {
+                    ensureSpace(70);
+                    doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Product-wise Sales Summary', 36, doc.y);
+                    doc.moveDown(0.4);
+                    const pTop = doc.y;
+                    doc.rect(36, pTop, 523, 20).fill('#14532D');
+                    doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8.5);
+                    doc.text('Product', 44, pTop + 6, { width: 170 });
+                    doc.text('POS Qty', 218, pTop + 6, { width: 65, align: 'right' });
+                    doc.text('Online Qty', 288, pTop + 6, { width: 65, align: 'right' });
+                    doc.text('Total Sold', 358, pTop + 6, { width: 85, align: 'right' });
+                    doc.text('Amount (Rs.)', 448, pTop + 6, { width: 103, align: 'right' });
+                    doc.y = pTop + 24;
+                    if (productSummary.length === 0) {
+                        doc.fillColor('#64748B').font('Helvetica').fontSize(9).text('No product sales found in selected date range.', 44, doc.y);
+                        doc.moveDown(1);
+                    }
+                    else {
+                        let pTotalAmt = 0;
+                        const drawProdHeader = () => {
+                            const pTop = doc.y;
+                            doc.rect(36, pTop, 523, 20).fill('#14532D');
+                            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8.5);
+                            doc.text('Product', 44, pTop + 6, { width: 170 });
+                            doc.text('POS Qty', 218, pTop + 6, { width: 65, align: 'right' });
+                            doc.text('Online Qty', 288, pTop + 6, { width: 65, align: 'right' });
+                            doc.text('Total Sold', 358, pTop + 6, { width: 85, align: 'right' });
+                            doc.text('Amount (Rs.)', 448, pTop + 6, { width: 103, align: 'right' });
+                            doc.y = pTop + 24;
+                        };
+                        productSummary.forEach((p, idx) => {
+                            const rowH = Math.max(18, doc.heightOfString(String(p.productName || '-'), { width: 170 }) + 6);
+                            if (doc.y + rowH > 790) {
+                                doc.addPage();
+                                drawProdHeader();
+                            }
+                            const rowY = doc.y;
+                            if (idx % 2 === 1) {
+                                doc.rect(36, rowY - 2, 523, rowH).fill('#F8FAFC');
+                            }
+                            pTotalAmt += p.totalAmount;
+                            doc.fillColor('#1F2937').font('Helvetica').fontSize(8.5);
+                            doc.text(`${p.productName}`, 44, rowY, { width: 170 });
+                            doc.text(`${p.counterQty} ${p.unit}`, 218, rowY, { width: 65, align: 'right' });
+                            doc.text(`${p.onlineQty} ${p.unit}`, 288, rowY, { width: 65, align: 'right' });
+                            doc.font('Helvetica-Bold').text(`${p.totalQty} ${p.unit}`, 358, rowY, { width: 85, align: 'right' });
+                            doc.fillColor('#166534').text(`Rs.${p.totalAmount.toFixed(2)}`, 448, rowY, { width: 103, align: 'right' });
+                            doc.y = rowY + rowH;
+                        });
+                        ensureSpace(24);
+                        doc.moveTo(36, doc.y).lineTo(559, doc.y).strokeColor('#CBD5E1').stroke();
+                        doc.moveDown(0.3);
+                        doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(9).text(`Product Sales Total: Rs.${pTotalAmt.toFixed(2)}`, 350, doc.y, { width: 201, align: 'right' });
+                        doc.moveDown(1);
+                    }
+                }
+
+                if (includeBills) {
+                    ensureSpace(70);
+                    doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Bill-by-Bill Sales Register', 36, doc.y);
+                    doc.moveDown(0.4);
+                    const drawBillHeader = () => {
+                        const bTop = doc.y;
+                        doc.rect(36, bTop, 523, 20).fill('#F0FDF4');
+                        doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8);
+                        doc.text('Date', 42, bTop + 6, { width: 62 });
+                        doc.text('Invoice #', 106, bTop + 6, { width: 82 });
+                        doc.text('Customer', 190, bTop + 6, { width: 118 });
+                        doc.text('Mode', 310, bTop + 6, { width: 88 });
+                        doc.text('Paid', 400, bTop + 6, { width: 50, align: 'right' });
+                        doc.text('Credit', 452, bTop + 6, { width: 46, align: 'right' });
+                        doc.text('Total', 500, bTop + 6, { width: 55, align: 'right' });
+                        doc.y = bTop + 24;
+                    };
+                    drawBillHeader();
+                    if (rowsToExport.length === 0) {
+                        doc.fillColor('#64748B').font('Helvetica').fontSize(9).text('No bills found in selected period.', 42, doc.y);
+                    }
+                    else {
+                        for (const row of rowsToExport) {
+                            const dateStr = new Date(row.createdAt).toLocaleDateString('en-IN');
+                            const refStr = String(row.ref || '-');
+                            const custStr = String(row.customerName || 'Walk-in');
+                            const modeStr = `${row.channel === 'ONLINE' ? 'WEB' : 'POS'} ${row.method}`;
+                            doc.font('Helvetica').fontSize(8);
+                            const rowH = Math.max(
+                                17,
+                                doc.heightOfString(refStr, { width: 82 }) + 5,
+                                doc.heightOfString(custStr, { width: 118 }) + 5,
+                                doc.heightOfString(modeStr, { width: 88 }) + 5
+                            );
+                            if (doc.y + rowH > 790) {
+                                doc.addPage();
+                                drawBillHeader();
+                            }
+                            const y = doc.y;
+                            doc.fillColor('#1F2937').font('Helvetica').fontSize(8);
+                            doc.text(dateStr, 42, y, { width: 62 });
+                            doc.font('Helvetica-Bold').text(refStr, 106, y, { width: 82 });
+                            doc.font('Helvetica').text(custStr, 190, y, { width: 118 });
+                            doc.text(modeStr, 310, y, { width: 88 });
+                            doc.text(`Rs.${Number(row.paid || 0).toFixed(0)}`, 400, y, { width: 50, align: 'right' });
+                            doc.text(`Rs.${Number(row.credit || 0).toFixed(0)}`, 452, y, { width: 46, align: 'right' });
+                            doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(row.total || 0).toFixed(2)}`, 500, y, { width: 55, align: 'right' });
+                            doc.y = y + rowH;
+                        }
+                    }
                 }
                 doc.end();
             });
             res.setHeader('Content-Type', 'application/pdf');
-            res.setHeader('Content-Disposition', 'attachment; filename=suddhanta-sales-report.pdf');
+            res.setHeader('Content-Disposition', `attachment; filename=suddhanta-sales-${startLabel.replace(/\//g, '-')}-to-${endLabel.replace(/\//g, '-')}.pdf`);
             return res.send(pdfBuffer);
         }
         const workbook = new exceljs_1.default.Workbook();
-        const sheet = workbook.addWorksheet('Sales Report');
-        sheet.columns = [
-            { header: 'Date', key: 'date', width: 20 },
-            { header: 'Channel', key: 'channel', width: 12 },
-            { header: 'Invoice / Order #', key: 'invoiceNumber', width: 22 },
-            { header: 'Shop', key: 'shop', width: 22 },
-            { header: 'Customer', key: 'customer', width: 24 },
-            { header: 'Payment Method', key: 'method', width: 22 },
-            { header: 'Total (INR)', key: 'total', width: 15 },
-            { header: 'Paid (INR)', key: 'paid', width: 15 },
-            { header: 'Credit (INR)', key: 'credit', width: 15 },
-        ];
-        for (const row of rowsToExport) {
-            sheet.addRow({
-                date: new Date(row.createdAt).toLocaleString('en-IN'),
-                channel: row.channel,
-                invoiceNumber: row.ref,
-                shop: row.shopName,
-                customer: row.customerName,
-                method: row.method,
-                total: row.total,
-                paid: row.paid,
-                credit: row.credit,
-            });
+        if (includeProducts) {
+            const pSheet = workbook.addWorksheet('Product Sales Summary');
+            pSheet.columns = [
+                { header: 'Product', key: 'productName', width: 26 },
+                { header: 'Unit', key: 'unit', width: 12 },
+                { header: 'POS Qty', key: 'counterQty', width: 14 },
+                { header: 'Online Qty', key: 'onlineQty', width: 14 },
+                { header: 'Total Sold Qty', key: 'totalQty', width: 16 },
+                { header: 'Total Sales (INR)', key: 'totalAmount', width: 18 },
+            ];
+            for (const p of productSummary) {
+                pSheet.addRow(p);
+            }
+        }
+        if (includeBills) {
+            const sheet = workbook.addWorksheet('Sales Bills');
+            sheet.columns = [
+                { header: 'Date', key: 'date', width: 20 },
+                { header: 'Channel', key: 'channel', width: 12 },
+                { header: 'Invoice / Order #', key: 'invoiceNumber', width: 22 },
+                { header: 'Shop', key: 'shop', width: 22 },
+                { header: 'Customer', key: 'customer', width: 24 },
+                { header: 'Payment Method', key: 'method', width: 22 },
+                { header: 'Total (INR)', key: 'total', width: 15 },
+                { header: 'Paid (INR)', key: 'paid', width: 15 },
+                { header: 'Credit (INR)', key: 'credit', width: 15 },
+            ];
+            for (const row of rowsToExport) {
+                sheet.addRow({
+                    date: new Date(row.createdAt).toLocaleString('en-IN'),
+                    channel: row.channel,
+                    invoiceNumber: row.ref,
+                    shop: row.shopName,
+                    customer: row.customerName,
+                    method: row.method,
+                    total: row.total,
+                    paid: row.paid,
+                    credit: row.credit,
+                });
+            }
         }
         const buf = await workbook.xlsx.writeBuffer();
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -751,8 +994,7 @@ async function getProductProfitabilityReport(req, res, next) {
                 {
                     $match: {
                         organizationId: orgId,
-                        ...(shopId ? { shopId } : {}),
-                        ...(plantId ? { plantId, shopId: null } : {}),
+                        ...(shopId ? { shopId } : plantId ? { plantId, shopId: null } : {}),
                         status: 'COMPLETED',
                         productionDate: { $gte: start, $lte: end },
                     },
@@ -909,6 +1151,28 @@ async function getProductProfitabilityReport(req, res, next) {
         const overallMarginPercent = totalProductRevenue > 0
             ? Number(((totalGrossProfit / totalProductRevenue) * 100).toFixed(1))
             : 0;
+        const isStaffCaller = req.user.role === constants_1.ROLES.PLANT_STAFF || req.user.role === constants_1.ROLES.SHOP_STAFF;
+        const isShopAdminCaller = req.user.role === constants_1.ROLES.SHOP_ADMIN;
+        if (isStaffCaller || isShopAdminCaller) {
+            const sanitizedProducts = rows.map((r) => {
+                const { unitCost: _uc, totalProductionCost: _tpc, totalCostOfSold: _tcs, expectedProfitPerUnit: _eppu, expectedMarginPercent: _emp, profitPerUnitSold: _ppus, profitPerLitreMilk: _pplm, ...rest } = r;
+                if (isStaffCaller) {
+                    delete rest.grossProfit;
+                    delete rest.marginPercent;
+                }
+                return rest;
+            });
+            return (0, apiResponse_1.sendSuccess)(res, {
+                period: { start, end },
+                summary: {
+                    totalMilkAllocatedLitres,
+                    totalProductRevenue,
+                    highestRevenueProduct,
+                    ...(isStaffCaller ? {} : { totalGrossProfit, overallMarginPercent, highestProfitProduct, highestMarginProduct }),
+                },
+                products: sanitizedProducts,
+            });
+        }
         return (0, apiResponse_1.sendSuccess)(res, {
             period: { start, end },
             summary: {

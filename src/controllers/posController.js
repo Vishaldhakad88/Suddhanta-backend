@@ -117,13 +117,13 @@ async function createPosSale(req, res, next) {
     try {
         const loc = resolvePosLocation(req);
         const result = await (0, posService_1.createCounterSale)({
+            ...req.body,
             organizationId: req.scope.organizationId,
             locationType: loc.locationType,
             shopId: loc.shopId,
             plantId: loc.plantId,
             userId: req.user.id,
             userRole: req.user.role,
-            ...req.body,
         });
         return (0, apiResponse_1.sendSuccess)(res, result, 'Sale completed successfully', result.duplicatePrevented ? 200 : 201);
     }
@@ -149,11 +149,45 @@ async function listSales(req, res, next) {
         }
         if (req.query.status)
             filter.status = req.query.status;
+        if (req.query.startDate || req.query.endDate) {
+            const dateFilter = {};
+            if (req.query.startDate) {
+                const start = new Date(`${String(req.query.startDate).slice(0, 10)}T00:00:00.000+05:30`);
+                if (!Number.isNaN(start.getTime()))
+                    dateFilter.$gte = start;
+            }
+            if (req.query.endDate) {
+                const end = new Date(`${String(req.query.endDate).slice(0, 10)}T23:59:59.999+05:30`);
+                if (!Number.isNaN(end.getTime()))
+                    dateFilter.$lte = end;
+            }
+            if (Object.keys(dateFilter).length > 0) {
+                filter.createdAt = dateFilter;
+            }
+        }
+        const productIdFilter = req.query.productId && mongoose_1.default.Types.ObjectId.isValid(String(req.query.productId))
+            ? new mongoose_1.default.Types.ObjectId(String(req.query.productId))
+            : null;
+        if (productIdFilter) {
+            const matchingSaleIds = await models_1.SaleItem.distinct('saleId', {
+                organizationId: new mongoose_1.default.Types.ObjectId(req.scope.organizationId),
+                productId: productIdFilter,
+                ...(filter.createdAt ? { createdAt: filter.createdAt } : {}),
+            });
+            filter._id = { $in: matchingSaleIds };
+        }
         if (req.query.search) {
             const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search).trim()), 'i');
             filter.$or = [{ invoiceNumber: rx }, { customerName: rx }, { customerPhone: rx }];
         }
-        const [sales, total] = await Promise.all([
+        const summaryMatch = {
+            ...filter,
+            organizationId: new mongoose_1.default.Types.ObjectId(req.scope.organizationId),
+            ...(filter.shopId ? { shopId: new mongoose_1.default.Types.ObjectId(String(filter.shopId)) } : {}),
+            ...(filter.plantId ? { plantId: new mongoose_1.default.Types.ObjectId(String(filter.plantId)) } : {}),
+            status: filter.status || 'COMPLETED',
+        };
+        const [sales, total, productSummary] = await Promise.all([
             models_1.Sale.find(filter)
                 .populate('shopId', 'name code')
                 .populate('plantId', 'name code')
@@ -163,12 +197,41 @@ async function listSales(req, res, next) {
                 .limit(limit)
                 .lean(),
             models_1.Sale.countDocuments(filter),
+            models_1.Sale.aggregate([
+                { $match: summaryMatch },
+                { $lookup: { from: 'saleItems', localField: '_id', foreignField: 'saleId', as: 'items' } },
+                { $unwind: '$items' },
+                ...(productIdFilter ? [{ $match: { 'items.productId': productIdFilter } }] : []),
+                {
+                    $group: {
+                        _id: '$items.productId',
+                        productName: { $first: '$items.productName' },
+                        unit: { $first: '$items.unit' },
+                        totalQuantity: { $sum: '$items.quantity' },
+                        totalAmount: { $sum: '$items.totalAmount' },
+                        saleIds: { $addToSet: '$_id' },
+                    },
+                },
+                {
+                    $project: {
+                        _id: 0,
+                        productId: '$_id',
+                        productName: 1,
+                        unit: 1,
+                        totalQuantity: { $round: ['$totalQuantity', 2] },
+                        totalAmount: { $round: ['$totalAmount', 2] },
+                        billsCount: { $size: '$saleIds' },
+                    },
+                },
+                { $sort: { totalAmount: -1 } },
+            ]),
         ]);
         return (0, apiResponse_1.sendSuccess)(res, sales, 'Sales fetched', 200, {
             page,
             limit,
             total,
             totalPages: Math.ceil(total / limit),
+            productSummary,
         });
     }
     catch (err) {
@@ -279,8 +342,9 @@ async function downloadInvoicePdf(req, res, next) {
         ]);
         const fallbackName = isPlantInvoice ? 'Suddhanta Dairy Plant' : 'Suddhanta Dairy Shop';
         const pdf = await (0, pdfGenerator_1.buildInvoicePdfBuffer)(invoice, locDoc?.name || fallbackName, locDoc?.address || '', locDoc?.phone || '', settings);
+        const safeName = String(invoice.invoiceNumber || 'invoice').replace(/[^a-zA-Z0-9._-]/g, '-');
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename=${invoice.invoiceNumber}.pdf`);
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}.pdf"`);
         return res.send(pdf);
     }
     catch (err) {

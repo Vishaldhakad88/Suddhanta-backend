@@ -95,7 +95,8 @@ exports.updateBusinessSettingsSchema = zod_1.z.object({
     upiId: zod_1.z.string().optional(),
     upiDisplayName: zod_1.z.string().optional(),
     upiQrNote: zod_1.z.string().optional(),
-    invoicePrefix: zod_1.z.string().min(1).max(10).optional(),
+    invoicePrefix: zod_1.z.string().trim().max(15).optional(),
+    nextInvoiceNumber: zod_1.z.coerce.number().int().min(1).optional(),
     invoiceFooter: zod_1.z.string().optional(),
     businessOpenTime: zod_1.z.string().optional(),
     businessCloseTime: zod_1.z.string().optional(),
@@ -680,7 +681,15 @@ async function getBusinessSettings(req, res, next) {
     try {
         const settings = await models_1.BusinessSettings.findOne({ organizationId: req.scope.organizationId }).lean();
         return (0, apiResponse_1.sendSuccess)(res, {
+            companyName: 'SUDDHANTA DAIRY',
+            invoicePrefix: 'SD',
+            taxEnabled: true,
+            defaultTaxRate: 0,
+            defaultDeliveryCharge: 20,
+            minOrderAmount: 100,
+            freeDeliveryThreshold: 500,
             ...(settings || {}),
+            nextInvoiceNumber: settings?.nextInvoiceNumber ?? 1001,
             integrations: {
                 cloudinaryConfigured: (0, env_1.isCloudinaryConfigured)(),
                 paymentGatewayConfigured: false, // Razorpay/gateway pending future integration
@@ -693,7 +702,20 @@ async function getBusinessSettings(req, res, next) {
 }
 async function updateBusinessSettings(req, res, next) {
     try {
-        const settings = await models_1.BusinessSettings.findOneAndUpdate({ organizationId: req.scope.organizationId }, { $set: req.body }, { new: true, upsert: true, runValidators: true });
+        const updateData = { ...req.body };
+        if (updateData.nextInvoiceNumber !== undefined) {
+            const current = await models_1.BusinessSettings.findOne({ organizationId: req.scope.organizationId })
+                .select('nextInvoiceNumber')
+                .lean();
+            if (current?.nextInvoiceNumber && Number(updateData.nextInvoiceNumber) < Number(current.nextInvoiceNumber)) {
+                delete updateData.nextInvoiceNumber;
+            }
+        }
+        const settings = await models_1.BusinessSettings.findOneAndUpdate(
+            { organizationId: req.scope.organizationId },
+            { $set: updateData },
+            { new: true, upsert: true, setDefaultsOnInsert: true, runValidators: true }
+        );
         await (0, auditService_1.recordAuditLog)({
             organizationId: req.scope.organizationId,
             actorUserId: req.user.id,
@@ -701,7 +723,7 @@ async function updateBusinessSettings(req, res, next) {
             action: 'UPDATE_BUSINESS_SETTINGS',
             entityType: 'BusinessSettings',
             entityId: String(settings._id),
-            afterData: req.body,
+            afterData: updateData,
         });
         return (0, apiResponse_1.sendSuccess)(res, settings, 'Business settings updated');
     }

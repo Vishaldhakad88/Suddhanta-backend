@@ -25,6 +25,7 @@ const transaction_1 = require("../utils/transaction");
 const auditService_1 = require("./auditService");
 const galaService_1 = require("./galaService");
 const inventoryService_1 = require("./inventoryService");
+const invoiceNumberService_1 = require("./invoiceNumberService");
 function resolveOrderOwner(order) {
     if (order?.assignedPlantId) {
         return {
@@ -504,7 +505,7 @@ async function shopRespondToOrder(params) {
         order.assignedPlantId = null;
         order.orderStatus = constants_1.ORDER_STATUS.PLACED;
         await order.save(session ? { session } : undefined);
-        await models_1.PaymentVerification.updateMany({ organizationId: params.organizationId, orderId: order._id }, { $set: { shopId: null, assignedLocationType: null, assignedPlantId: null } }, session ? { session } : undefined);
+        await models_1.PaymentVerification.updateMany({ organizationId: params.organizationId, orderId: order._id }, { $set: { locationType: null, shopId: null, plantId: null } }, session ? { session } : undefined);
         await models_1.OrderStatusHistory.create([
             {
                 organizationId: params.organizationId,
@@ -1230,20 +1231,21 @@ async function createOrderInvoiceIfMissing(order, session) {
         return;
     const items = await models_1.OrderItem.find({ orderId: order._id }).session(session || null);
     const customer = await models_1.Customer.findById(order.customerId).session(session || null);
+    const invoiceNumber = await (0, invoiceNumberService_1.generateNextInvoiceNumber)(order.organizationId, session);
     await models_1.Invoice.create([
         {
             organizationId: order.organizationId,
             locationType: owner.locationType,
             shopId: owner.shopId,
             plantId: owner.plantId,
-            invoiceNumber: `INV-${order.orderNumber}`,
+            invoiceNumber,
             orderId: order._id,
             customerId: order.customerId,
             customerSnapshot: {
                 name: order.deliveryAddressSnapshot?.fullName || customer?.name || 'Online Customer',
                 phone: order.deliveryAddressSnapshot?.phone || customer?.phone || '',
                 address: order.deliveryAddressSnapshot
-                    ? `${order.deliveryAddressSnapshot.line1}, ${order.deliveryAddressSnapshot.city}`
+                    ? [order.deliveryAddressSnapshot.line1, order.deliveryAddressSnapshot.city].filter(Boolean).join(', ')
                     : 'Shop Pickup',
             },
             itemsSnapshot: items.map((i) => ({
@@ -1257,6 +1259,7 @@ async function createOrderInvoiceIfMissing(order, session) {
                 totalAmount: i.totalAmount,
             })),
             subtotal: order.subtotal,
+            deliveryCharge: order.deliveryCharge || 0,
             taxAmount: order.taxAmount,
             discountAmount: order.discountAmount,
             totalAmount: order.totalAmount,

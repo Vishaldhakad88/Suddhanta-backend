@@ -40,9 +40,9 @@ exports.forgotPasswordSchema = zod_1.z.object({
     email: zod_1.z.string().email(),
 });
 exports.resetPasswordSchema = zod_1.z.object({
-    token: zod_1.z.string().trim().min(10).optional(),
-    email: zod_1.z.string().trim().email().optional(),
-    otp: zod_1.z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit OTP sent to your email').optional(),
+    token: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.string().trim().min(10).optional()),
+    email: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.string().trim().email().optional()),
+    otp: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit OTP sent to your email').optional()),
     newPassword: zod_1.z.string().min(6).max(100),
 }).refine((d) => Boolean(d.token || (d.email && d.otp)), {
     message: 'Provide either a reset token or your email and 6-digit OTP',
@@ -546,8 +546,25 @@ async function resetPassword(req, res, next) {
             }
             const expectedOtpHash = (0, jwt_1.hashToken)(`${normalizedEmail}:${otp}`);
             if (expectedOtpHash !== user.resetPasswordOtpHash) {
-                user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-                await user.save();
+                const updatedAttemptUser = await models_1.User.findOneAndUpdate(
+                    { _id: user._id },
+                    { $inc: { resetPasswordAttempts: 1 } },
+                    { new: true }
+                ).select('+resetPasswordAttempts');
+                if ((updatedAttemptUser?.resetPasswordAttempts || 0) >= 5) {
+                    await models_1.User.updateOne(
+                        { _id: user._id },
+                        {
+                            $set: {
+                                resetPasswordTokenHash: null,
+                                resetPasswordOtpHash: null,
+                                resetPasswordExpiresAt: null,
+                                resetPasswordAttempts: 0,
+                            },
+                        }
+                    );
+                    return next(new apiResponse_1.AppError('Too many incorrect OTP attempts. Please request a new OTP.', 400, 'OTP_ATTEMPTS_EXCEEDED'));
+                }
                 return next(new apiResponse_1.AppError('Invalid OTP. Please check your email and try again.', 400, 'INVALID_RESET_OTP'));
             }
         }

@@ -14,13 +14,7 @@ const auditService_1 = require("./auditService");
 const customerLedgerService_1 = require("./customerLedgerService");
 const galaService_1 = require("./galaService");
 const inventoryService_1 = require("./inventoryService");
-async function generateInvoiceNumber(organizationId) {
-    const settings = await models_1.BusinessSettings.findOne({ organizationId }).lean();
-    const prefix = settings?.invoicePrefix || 'SD';
-    const ts = Date.now().toString().slice(-6);
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-INV-${ts}${rand}`;
-}
+const invoiceNumberService_1 = require("./invoiceNumberService");
 async function createCounterSale(input) {
     if (!input.items || input.items.length === 0) {
         throw new apiResponse_1.AppError('At least one product item is required', 400, 'EMPTY_CART');
@@ -201,7 +195,7 @@ async function createCounterSale(input) {
             }
         }
         const paidAmount = Number((cashPaid + onlinePaid).toFixed(2));
-        const invoiceNumber = await generateInvoiceNumber(input.organizationId);
+        const invoiceNumber = await (0, invoiceNumberService_1.generateNextInvoiceNumber)(input.organizationId, session);
         const [sale] = await models_1.Sale.create([
             {
                 _id: saleObjectId,

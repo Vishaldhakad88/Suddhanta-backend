@@ -49,6 +49,7 @@ async function seedDatabase(options) {
         upiDisplayName: 'Suddhanta Dairy Pvt Ltd',
         upiQrNote: 'Suddhanta Dairy Order Payment',
         invoicePrefix: 'SD',
+        nextInvoiceNumber: 1001,
         invoiceFooter: 'Thank you for trusting Suddhanta Dairy. Freshness Guaranteed!',
         businessOpenTime: '05:30',
         businessCloseTime: '22:00',

@@ -51,29 +51,35 @@ function buildInvoicePdfBuffer(invoice, shopName, shopAddress, shopPhone, settin
         let y = tableTop + 28;
         doc.font('Helvetica').fontSize(9).fillColor('#1F2937');
         for (const item of invoice.itemsSnapshot || []) {
-            if (y > 740) {
+            const label = `${item.productName} (${item.unit})`;
+            const rowH = Math.max(18, doc.heightOfString(label, { width: 190 }) + 6);
+            if (y + rowH > 740) {
                 doc.addPage();
                 y = 45;
             }
-            doc.text(`${item.productName} (${item.unit})`, 48, y, { width: 190 });
+            doc.text(label, 48, y, { width: 190 });
             doc.text(String(item.quantity), 245, y, { width: 65, align: 'right' });
-            doc.text(`Rs.${item.unitPrice.toFixed(2)}`, 315, y, { width: 65, align: 'right' });
-            doc.text(`Rs.${item.taxAmount.toFixed(2)}`, 385, y, { width: 65, align: 'right' });
-            doc.text(`Rs.${item.totalAmount.toFixed(2)}`, 455, y, { width: 92, align: 'right' });
-            y += 20;
+            doc.text(`Rs.${Number(item.unitPrice || 0).toFixed(2)}`, 315, y, { width: 65, align: 'right' });
+            doc.text(`Rs.${Number(item.taxAmount || 0).toFixed(2)}`, 385, y, { width: 65, align: 'right' });
+            doc.text(`Rs.${Number(item.totalAmount || 0).toFixed(2)}`, 455, y, { width: 92, align: 'right' });
+            y += rowH;
         }
-        if (y > 670) {
+        if (y > 650) {
             doc.addPage();
             y = 45;
         }
         doc.moveTo(40, y + 4).lineTo(555, y + 4).strokeColor('#E5E7EB').stroke();
         y += 14;
         doc.fontSize(10);
-        doc.text(`Subtotal: Rs.${invoice.subtotal.toFixed(2)}`, 350, y, { width: 197, align: 'right' });
+        doc.text(`Subtotal: Rs.${Number(invoice.subtotal || 0).toFixed(2)}`, 350, y, { width: 197, align: 'right' });
         y += 16;
-        doc.text(`Discount: -Rs.${invoice.discountAmount.toFixed(2)}`, 350, y, { width: 197, align: 'right' });
+        if (Number(invoice.deliveryCharge || 0) > 0) {
+            doc.text(`Delivery Charge: Rs.${Number(invoice.deliveryCharge || 0).toFixed(2)}`, 350, y, { width: 197, align: 'right' });
+            y += 16;
+        }
+        doc.text(`Discount: -Rs.${Number(invoice.discountAmount || 0).toFixed(2)}`, 350, y, { width: 197, align: 'right' });
         y += 16;
-        doc.text(`Tax: Rs.${invoice.taxAmount.toFixed(2)}`, 350, y, { width: 197, align: 'right' });
+        doc.text(`Tax: Rs.${Number(invoice.taxAmount || 0).toFixed(2)}`, 350, y, { width: 197, align: 'right' });
         y += 18;
         doc.font('Helvetica-Bold').fontSize(12).fillColor('#166534');
         doc.text(`Grand Total: Rs.${invoice.totalAmount.toFixed(2)}`, 350, y, { width: 197, align: 'right' });

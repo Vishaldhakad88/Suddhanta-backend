@@ -53,6 +53,7 @@ const businessSettingsSchema = new mongoose_1.Schema({
     upiDisplayName: { type: String, default: 'Suddhanta Dairy' },
     upiQrNote: { type: String, default: 'Suddhanta Dairy Order Payment' },
     invoicePrefix: { type: String, default: 'SD' },
+    nextInvoiceNumber: { type: Number, default: 1001, min: 1 },
     invoiceFooter: { type: String, default: 'Thank you for choosing Suddhanta Dairy. Pure & Fresh Always!' },
     businessOpenTime: { type: String, default: '06:00' },
     businessCloseTime: { type: String, default: '22:00' },
