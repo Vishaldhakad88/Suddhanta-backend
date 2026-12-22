@@ -36,12 +36,26 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.StockTransfer = void 0;
 const mongoose_1 = __importStar(require("mongoose"));
 const constants_1 = require("../utils/constants");
+const transferPaymentSchema = new mongoose_1.Schema({
+    amount: { type: Number, required: true, min: 0.01 },
+    paymentMethod: { type: String, enum: ['CASH', 'ONLINE'], default: 'CASH' },
+    note: { type: String, default: '' },
+    idempotencyKey: { type: String, default: null },
+    paidAt: { type: Date, default: Date.now },
+    recordedBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
+}, { _id: true });
 const stockTransferSchema = new mongoose_1.Schema({
     organizationId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Organization', required: true },
     challanNumber: { type: String, required: true, uppercase: true, trim: true },
     fromPlantId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Plant', required: true },
     toShopId: { type: mongoose_1.Schema.Types.ObjectId, ref: 'Shop', required: true },
     status: { type: String, enum: Object.values(constants_1.TRANSFER_STATUS), default: constants_1.TRANSFER_STATUS.DISPATCHED },
+    totalAmount: { type: Number, default: 0, min: 0 },
+    paidAmount: { type: Number, default: 0, min: 0 },
+    pendingAmount: { type: Number, default: 0, min: 0 },
+    paymentStatus: { type: String, enum: ['UNPAID', 'PARTIAL', 'PAID'], default: 'UNPAID' },
+    payments: { type: [transferPaymentSchema], default: [] },
+    idempotencyKey: { type: String, default: undefined },
     dispatchedBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
     dispatchedAt: { type: Date, default: null },
     receivedBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
@@ -52,6 +66,7 @@ const stockTransferSchema = new mongoose_1.Schema({
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'stockTransfers' });
 stockTransferSchema.index({ organizationId: 1, challanNumber: 1 }, { unique: true });
+stockTransferSchema.index({ organizationId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 stockTransferSchema.index({ fromPlantId: 1, status: 1 });
 stockTransferSchema.index({ toShopId: 1, status: 1 });
 exports.StockTransfer = mongoose_1.default.model('StockTransfer', stockTransferSchema);

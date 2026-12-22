@@ -55,6 +55,7 @@ const supplierSchema = new mongoose_1.Schema({
     bankDetails: { type: String, default: '' },
     gstNumber: { type: String, default: '' },
     isActive: { type: Boolean, default: true },
+    isDeleted: { type: Boolean, default: false },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'suppliers' });
 supplierSchema.index({ organizationId: 1, plantId: 1, supplierType: 1 });

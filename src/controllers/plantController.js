@@ -10,8 +10,10 @@ exports.updateMilkFatRates = updateMilkFatRates;
 exports.listSuppliers = listSuppliers;
 exports.createSupplier = createSupplier;
 exports.updateSupplier = updateSupplier;
+exports.deleteSupplier = deleteSupplier;
 exports.getFarmerLedger = getFarmerLedger;
 exports.settleFarmerPayment = settleFarmerPayment;
+exports.deleteFarmerPayment = deleteFarmerPayment;
 exports.listMilkCollections = listMilkCollections;
 exports.createMilkCollection = createMilkCollection;
 exports.updateMilkCollection = updateMilkCollection;
@@ -81,10 +83,10 @@ exports.milkCollectionSchema = zod_1.z.object({
     temperature: zod_1.z.coerce.number().optional().default(4.5),
     lactometerReading: zod_1.z.coerce.number().optional().default(28),
     qualityStatus: zod_1.z.enum(['ACCEPTED', 'REJECTED']).default('ACCEPTED'),
-    ratePerFat: zod_1.z.coerce.number().min(0).optional(),
-    ratePerLitre: zod_1.z.coerce.number().min(0).optional(),
+    ratePerFat: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.coerce.number().min(0).optional()),
+    ratePerLitre: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.coerce.number().min(0).optional()),
     paymentMethod: zod_1.z.enum(['CASH', 'ONLINE', 'CREDIT']).default('CREDIT'),
-    paidAmount: zod_1.z.coerce.number().min(0).optional(),
+    paidAmount: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.coerce.number().min(0).optional()),
     notes: zod_1.z.string().optional().default(''),
     collectionDate: zod_1.z.string().optional(),
 });
@@ -101,7 +103,7 @@ exports.productionSchema = zod_1.z.object({
     productionDate: zod_1.z.string().optional(),
     expiryDate: zod_1.z.string().optional(),
     inputMilkLitres: zod_1.z.coerce.number().min(0).default(0),
-    milkCostPerLitre: zod_1.z.coerce.number().min(0).optional(),
+    milkCostPerLitre: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.coerce.number().min(0).optional()),
     otherCost: zod_1.z.coerce.number().min(0).default(0),
     inputMaterials: zod_1.z
         .array(zod_1.z.object({
@@ -359,7 +361,7 @@ async function getPlantDashboard(req, res, next) {
             models_1.GalaAccount.find({ organizationId: orgId, locationType: 'PLANT', plantId }).lean(),
             getLocationAvailableMilkLitres(orgId, { locationType: 'PLANT', plantId, shopId: null }, null),
             models_1.Supplier.aggregate([
-                { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), supplierType: 'FARMER' } },
+                { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), supplierType: 'FARMER', isDeleted: { $ne: true } } },
                 { $group: { _id: null, totalDue: { $sum: '$currentPayable' } } },
             ]),
             models_1.Order.countDocuments({ organizationId: new mongoose_1.default.Types.ObjectId(orgId), assignedPlantId: new mongoose_1.default.Types.ObjectId(plantId) }),
@@ -498,7 +500,7 @@ async function updateMilkFatRates(req, res, next) {
 // ==================== SUPPLIERS & FARMER LEDGER ====================
 async function listSuppliers(req, res, next) {
     try {
-        const filter = { organizationId: req.scope.organizationId };
+        const filter = { organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
             filter.shopId = req.scope.shopId;
         }
@@ -526,8 +528,9 @@ async function listSuppliers(req, res, next) {
         const farmerIds = suppliers.filter((s) => s.supplierType === 'FARMER').map((s) => s._id);
         let collectionStats = [];
         let settlementStats = [];
+        let purchaseStats = [];
         if (farmerIds.length) {
-            [collectionStats, settlementStats] = await Promise.all([
+            [collectionStats, settlementStats, purchaseStats] = await Promise.all([
                 models_1.MilkCollection.aggregate([
                     { $match: { supplierId: { $in: farmerIds }, qualityStatus: 'ACCEPTED' } },
                     {
@@ -544,18 +547,25 @@ async function listSuppliers(req, res, next) {
                     { $match: { supplierId: { $in: farmerIds }, referenceType: 'FARMER_SETTLEMENT', status: 'COMPLETED' } },
                     { $group: { _id: '$supplierId', settledPaid: { $sum: '$amount' } } },
                 ]),
+                models_1.Purchase.aggregate([
+                    { $match: { supplierId: { $in: farmerIds }, status: 'RECEIVED' } },
+                    { $group: { _id: '$supplierId', total: { $sum: '$totalAmount' }, paid: { $sum: '$paidAmount' } } },
+                ]),
             ]);
         }
         const colMap = new Map(collectionStats.map((r) => [String(r._id), r]));
         const setMap = new Map(settlementStats.map((r) => [String(r._id), r]));
+        const purMap = new Map(purchaseStats.map((r) => [String(r._id), r]));
         const enriched = suppliers.map((s) => {
             const c = colMap.get(String(s._id));
             const st = setMap.get(String(s._id));
+            const pr = purMap.get(String(s._id));
             const opening = Number(s.openingBalance || 0);
             const totalLitres = Number((c?.totalLitres || 0).toFixed(2));
             const totalEarned = Number((c?.totalEarned || 0).toFixed(2));
+            const purchaseDue = Number(((pr?.total || 0) - (pr?.paid || 0)).toFixed(2));
             const totalPaid = Number(((c?.spotPaid || 0) + (st?.settledPaid || 0)).toFixed(2));
-            const pendingBalance = Number((opening + totalEarned - totalPaid).toFixed(2));
+            const pendingBalance = Number((opening + totalEarned + purchaseDue - totalPaid).toFixed(2));
             return {
                 ...s,
                 stats: {
@@ -596,6 +606,7 @@ async function createSupplier(req, res, next) {
         const phoneRegex = (0, apiResponse_1.buildPhoneMatchRegex)(req.body.phone);
         const dupPhone = await models_1.Supplier.findOne({
             organizationId: req.scope.organizationId,
+            isDeleted: { $ne: true },
             phone: phoneRegex,
         }).lean();
         if (dupPhone) {
@@ -604,7 +615,7 @@ async function createSupplier(req, res, next) {
         }
         let farmerCode = req.body.farmerCode ? String(req.body.farmerCode).trim().toUpperCase() : '';
         if (farmerCode) {
-            const dup = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, farmerCode }).lean();
+            const dup = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, isDeleted: { $ne: true }, farmerCode }).lean();
             if (dup) {
                 return next(new apiResponse_1.AppError(`Farmer / Supplier ID "${farmerCode}" is already assigned to ${dup.name}`, 409, 'DUPLICATE_FARMER_CODE'));
             }
@@ -644,7 +655,7 @@ async function createSupplier(req, res, next) {
 }
 async function updateSupplier(req, res, next) {
     try {
-        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId };
+        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
             supplierFilter.shopId = req.scope.shopId;
         }
@@ -659,7 +670,7 @@ async function updateSupplier(req, res, next) {
         const beforeData = { farmerCode: supplier.farmerCode, name: supplier.name, phone: supplier.phone, address: supplier.address, openingBalance: supplier.openingBalance };
         if (req.body.farmerCode !== undefined && String(req.body.farmerCode).trim()) {
             const nextCode = String(req.body.farmerCode).trim().toUpperCase();
-            const dup = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, farmerCode: nextCode, _id: { $ne: supplier._id } }).lean();
+            const dup = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, isDeleted: { $ne: true }, farmerCode: nextCode, _id: { $ne: supplier._id } }).lean();
             if (dup) {
                 return next(new apiResponse_1.AppError(`Farmer / Supplier ID "${nextCode}" is already assigned to ${dup.name}`, 409, 'DUPLICATE_FARMER_CODE'));
             }
@@ -668,7 +679,7 @@ async function updateSupplier(req, res, next) {
         if (req.body.phone !== undefined && String(req.body.phone).trim()) {
             const normalizedPhone = (0, apiResponse_1.normalizePhone)(req.body.phone);
             const phoneRegex = (0, apiResponse_1.buildPhoneMatchRegex)(req.body.phone);
-            const dupPhone = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, phone: phoneRegex, _id: { $ne: supplier._id } }).lean();
+            const dupPhone = await models_1.Supplier.findOne({ organizationId: req.scope.organizationId, isDeleted: { $ne: true }, phone: phoneRegex, _id: { $ne: supplier._id } }).lean();
             if (dupPhone) {
                 const label = dupPhone.supplierType === 'FARMER' ? 'farmer' : 'supplier';
                 return next(new apiResponse_1.AppError(`A ${label} "${dupPhone.name}"${dupPhone.farmerCode ? ` (${dupPhone.farmerCode})` : ''} is already added with mobile number (${normalizedPhone}).`, 409, 'DUPLICATE_SUPPLIER_PHONE'));
@@ -711,7 +722,7 @@ async function updateSupplier(req, res, next) {
 }
 async function getFarmerLedger(req, res, next) {
     try {
-        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId };
+        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
             supplierFilter.shopId = req.scope.shopId;
         }
@@ -722,7 +733,7 @@ async function getFarmerLedger(req, res, next) {
         const supplier = await models_1.Supplier.findOne(supplierFilter).lean();
         if (!supplier)
             return next(new apiResponse_1.AppError('Farmer / Supplier not found', 404, 'SUPPLIER_NOT_FOUND'));
-        const [collections, payments] = await Promise.all([
+        const [collections, payments, purchaseAgg] = await Promise.all([
             models_1.MilkCollection.find({ organizationId: req.scope.organizationId, supplierId: supplier._id })
                 .sort({ collectionDate: -1 })
                 .lean(),
@@ -733,6 +744,10 @@ async function getFarmerLedger(req, res, next) {
             })
                 .sort({ createdAt: -1 })
                 .lean(),
+            models_1.Purchase.aggregate([
+                { $match: { supplierId: supplier._id, status: 'RECEIVED' } },
+                { $group: { _id: null, total: { $sum: '$totalAmount' }, paid: { $sum: '$paidAmount' } } },
+            ]),
         ]);
         const accepted = collections.filter((c) => c.qualityStatus === 'ACCEPTED');
         const totalLitres = Number(accepted.reduce((s, c) => s + (c.quantityLitres || 0), 0).toFixed(2));
@@ -746,7 +761,8 @@ async function getFarmerLedger(req, res, next) {
             .reduce((s, p) => s + (p.amount || 0), 0);
         const totalPaid = Number((spotPaid + settlementPaid).toFixed(2));
         const openingBalance = Number(supplier.openingBalance || 0);
-        const pendingBalance = Number((openingBalance + totalEarned - totalPaid).toFixed(2));
+        const purchaseDue = Number(((purchaseAgg[0]?.total || 0) - (purchaseAgg[0]?.paid || 0)).toFixed(2));
+        const pendingBalance = Number((openingBalance + totalEarned + purchaseDue - totalPaid).toFixed(2));
         return (0, apiResponse_1.sendSuccess)(res, {
             supplier,
             summary: {
@@ -769,7 +785,7 @@ async function getFarmerLedger(req, res, next) {
 async function settleFarmerPayment(req, res, next) {
     try {
         const { amount, paymentMethod, notes, idempotencyKey } = req.body;
-        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId };
+        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
         if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
             supplierFilter.shopId = req.scope.shopId;
         }
@@ -870,6 +886,137 @@ async function settleFarmerPayment(req, res, next) {
         next(err);
     }
 }
+async function deleteSupplier(req, res, next) {
+    try {
+        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            supplierFilter.shopId = req.scope.shopId;
+        }
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            supplierFilter.plantId = req.scope.plantId;
+            supplierFilter.shopId = null;
+        }
+        await (0, transaction_1.runInTransaction)(async (session) => {
+            const supplier = await models_1.Supplier.findOne(supplierFilter).session(session || null);
+            if (!supplier) {
+                throw new apiResponse_1.AppError('Farmer / Supplier not found', 404, 'SUPPLIER_NOT_FOUND');
+            }
+            const [acceptedAgg, settledAgg, purchaseAgg] = await Promise.all([
+                models_1.MilkCollection.aggregate([
+                    { $match: { supplierId: supplier._id, qualityStatus: 'ACCEPTED' } },
+                    { $group: { _id: null, earned: { $sum: '$totalAmount' }, spotPaid: { $sum: '$paidAmount' } } },
+                ]).session(session || null),
+                models_1.Payment.aggregate([
+                    { $match: { supplierId: supplier._id, referenceType: 'FARMER_SETTLEMENT', status: 'COMPLETED' } },
+                    { $group: { _id: null, paid: { $sum: '$amount' } } },
+                ]).session(session || null),
+                models_1.Purchase.aggregate([
+                    { $match: { supplierId: supplier._id, status: 'RECEIVED' } },
+                    { $group: { _id: null, total: { $sum: '$totalAmount' }, paid: { $sum: '$paidAmount' } } },
+                ]).session(session || null),
+            ]);
+            const purchaseDue = (purchaseAgg[0]?.total || 0) - (purchaseAgg[0]?.paid || 0);
+            const pending = Number(((supplier.openingBalance || 0) + (acceptedAgg[0]?.earned || 0) + purchaseDue - ((acceptedAgg[0]?.spotPaid || 0) + (settledAgg[0]?.paid || 0))).toFixed(2));
+            if (Math.abs(pending) > 0.01) {
+                const label = pending > 0 ? `Pending Due ₹${pending}` : `Excess Paid ₹${Math.abs(pending)}`;
+                throw new apiResponse_1.AppError(`This farmer still has a ${label} balance. Please settle or delete entries to bring the balance to ₹0 first.`, 400, 'NON_ZERO_BALANCE');
+            }
+            const [hasMilk, hasPurchase, hasPayments] = await Promise.all([
+                models_1.MilkCollection.exists({ supplierId: supplier._id }).session(session || null),
+                models_1.Purchase.exists({ supplierId: supplier._id }).session(session || null),
+                models_1.Payment.exists({ supplierId: supplier._id }).session(session || null),
+            ]);
+            if (!hasMilk && !hasPurchase && !hasPayments) {
+                await models_1.Supplier.deleteOne({ _id: supplier._id }, session ? { session } : undefined);
+            }
+            else {
+                supplier.isDeleted = true;
+                supplier.isActive = false;
+                supplier.currentPayable = 0;
+                await supplier.save(session ? { session } : undefined);
+            }
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: req.scope.organizationId,
+                actorUserId: req.user.id,
+                actorRole: req.user.role,
+                plantId: supplier.plantId ? String(supplier.plantId) : null,
+                shopId: supplier.shopId ? String(supplier.shopId) : null,
+                action: 'DELETE_SUPPLIER',
+                entityType: 'Supplier',
+                entityId: String(supplier._id),
+                beforeData: { farmerCode: supplier.farmerCode, name: supplier.name, phone: supplier.phone },
+            }, session);
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Farmer deleted from ledger');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function deleteFarmerPayment(req, res, next) {
+    try {
+        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            supplierFilter.shopId = req.scope.shopId;
+        }
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            supplierFilter.plantId = req.scope.plantId;
+            supplierFilter.shopId = null;
+        }
+        await (0, transaction_1.runInTransaction)(async (session) => {
+            const supplier = await models_1.Supplier.findOne(supplierFilter).session(session || null);
+            if (!supplier) {
+                throw new apiResponse_1.AppError('Farmer / Supplier not found', 404, 'SUPPLIER_NOT_FOUND');
+            }
+            const payment = await models_1.Payment.findOne({
+                _id: req.params.paymentId,
+                organizationId: req.scope.organizationId,
+                supplierId: supplier._id,
+                referenceType: 'FARMER_SETTLEMENT',
+                status: 'COMPLETED',
+            }).session(session || null);
+            if (!payment) {
+                throw new apiResponse_1.AppError('Farmer settlement payment not found', 404, 'PAYMENT_NOT_FOUND');
+            }
+            const locType = payment.locationType || (supplier.shopId ? 'SHOP' : 'PLANT');
+            const locPlantId = locType === 'PLANT' ? (payment.plantId || supplier.plantId) : null;
+            const locShopId = locType === 'SHOP' ? (payment.shopId || supplier.shopId) : null;
+            const galaType = payment.galaType || (payment.paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA);
+            await (0, galaService_1.recordGalaTransaction)({
+                organizationId: req.scope.organizationId,
+                locationType: locType,
+                plantId: locPlantId ? String(locPlantId) : null,
+                shopId: locShopId ? String(locShopId) : null,
+                accountType: galaType,
+                idempotencyKey: `REVERSAL:FARMER_PAY:${payment._id}`,
+                transactionType: 'REVERSAL',
+                direction: 'IN',
+                amount: payment.amount,
+                referenceType: 'FARMER_SETTLEMENT',
+                referenceId: String(payment._id),
+                reason: `Reversed deleted farmer payment (${supplier.name}): ₹${payment.amount}`,
+                createdBy: req.user.id,
+            }, session);
+            await models_1.Payment.deleteOne({ _id: payment._id }, session ? { session } : undefined);
+            await syncSupplierPayable(supplier._id, session);
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: req.scope.organizationId,
+                actorUserId: req.user.id,
+                actorRole: req.user.role,
+                plantId: locPlantId ? String(locPlantId) : null,
+                shopId: locShopId ? String(locShopId) : null,
+                action: 'DELETE_FARMER_PAYMENT',
+                entityType: 'Payment',
+                entityId: String(payment._id),
+                beforeData: { supplierId: String(supplier._id), amount: payment.amount, paymentMethod: payment.paymentMethod, notes: payment.notes },
+            }, session);
+        });
+        return (0, apiResponse_1.sendSuccess)(res, null, 'Farmer payment deleted & Gala/balance updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}
 // ==================== MILK PROCUREMENT ====================
 async function listMilkCollections(req, res, next) {
     try {
@@ -956,12 +1103,13 @@ async function createMilkCollection(req, res, next) {
         const loc = resolveMilkLocation(req);
         const data = req.body;
         const resolvedCollectionDate = resolveAdminCollectionDate(data.collectionDate, data.shift, req.user.role, new Date());
-        const supplierQuery = { _id: data.supplierId, organizationId: req.scope.organizationId };
+        const supplierQuery = { _id: data.supplierId, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
         if (loc.locationType === 'SHOP') {
             supplierQuery.shopId = loc.shopId;
         }
         else {
             supplierQuery.plantId = loc.plantId;
+            supplierQuery.shopId = null;
         }
         const supplier = await models_1.Supplier.findOne(supplierQuery).lean();
         if (!supplier)
@@ -1162,10 +1310,12 @@ async function updateMilkCollection(req, res, next) {
                 shopId: oldEntry.shopId ? String(oldEntry.shopId) : null,
             };
             const targetSupplierId = data.supplierId || String(oldEntry.supplierId);
+            const isReassigningSupplier = Boolean(data.supplierId && String(data.supplierId) !== String(oldEntry.supplierId));
             const supplierQuery = {
                 _id: targetSupplierId,
                 organizationId: req.scope.organizationId,
-                ...(loc.locationType === 'SHOP' ? { shopId: loc.shopId } : { plantId: loc.plantId }),
+                ...(isReassigningSupplier ? { isDeleted: { $ne: true } } : {}),
+                ...(loc.locationType === 'SHOP' ? { shopId: loc.shopId } : { plantId: loc.plantId, shopId: null }),
             };
             const targetSupplier = await models_1.Supplier.findOne(supplierQuery).session(session || null).lean();
             if (!targetSupplier)
@@ -1242,14 +1392,19 @@ async function updateMilkCollection(req, res, next) {
             }
             else {
                 const qtyDelta = Number((newAcceptedQty - oldAcceptedQty).toFixed(4));
-                if (qtyDelta !== 0 && milkProduct) {
+                const deltaProductId = newAcceptedQty === 0 && oldAcceptedQty > 0 && oldTankProductId
+                    ? oldTankProductId
+                    : milkProduct
+                        ? String(milkProduct._id)
+                        : null;
+                if (qtyDelta !== 0 && deltaProductId) {
                     if (qtyDelta > 0) {
                         await (0, inventoryService_1.addStock)({
                             organizationId: req.scope.organizationId,
                             locationType: loc.locationType,
                             plantId: loc.plantId,
                             shopId: loc.shopId,
-                            productId: String(milkProduct._id),
+                            productId: deltaProductId,
                             batchNumber: 'MILK-TANK',
                             quantity: qtyDelta,
                             costPrice: nextRatePerLitre,
@@ -1262,7 +1417,7 @@ async function updateMilkCollection(req, res, next) {
                     }
                     else {
                         const needRemove = Math.abs(qtyDelta);
-                        const tankStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, milkProduct._id, session, true);
+                        const tankStats = await getLocationAvailableMilkLitres(req.scope.organizationId, loc, deltaProductId, session, true);
                         if (tankStats.availableMilkLitres < needRemove - 1e-6) {
                             throw new apiResponse_1.AppError(`Cannot reduce milk by ${needRemove} L because only ${tankStats.availableMilkLitres} L is currently available in the tank.`, 400, 'INSUFFICIENT_MILK_STOCK');
                         }
@@ -1271,7 +1426,7 @@ async function updateMilkCollection(req, res, next) {
                             locationType: loc.locationType,
                             plantId: loc.plantId,
                             shopId: loc.shopId,
-                            productId: String(milkProduct._id),
+                            productId: deltaProductId,
                             batchNumber: 'MILK-TANK',
                             quantity: needRemove,
                             movementType: 'ADJUSTMENT',
@@ -1339,6 +1494,9 @@ async function updateMilkCollection(req, res, next) {
                         createdBy: req.user.id,
                     }, session);
                 }
+            }
+            else if (String(oldEntry.supplierId) !== String(targetSupplier._id) && nextPaidAmount > 0) {
+                await models_1.Payment.updateMany({ organizationId: req.scope.organizationId, referenceType: 'MILK_PROCUREMENT', referenceId: oldEntry._id, status: 'COMPLETED' }, { $set: { supplierId: targetSupplier._id } }, session ? { session } : undefined);
             }
             const beforeData = {
                 supplierId: oldEntry.supplierId,
@@ -1550,6 +1708,7 @@ async function listProductions(req, res, next) {
         const batchMap = new Map(batches.map((b) => [String(b.productionId), b]));
         const saleByBatchMap = new Map(batchSalesAgg.map((s) => [`${String(s._id.productId)}:${s._id.batchNumber}`, s]));
         const isPlantStaff = req.user.role === constants_1.ROLES.PLANT_STAFF;
+        const isShopStaff = req.user.role === constants_1.ROLES.SHOP_STAFF;
         const enrichedRows = rows.map((r) => {
             const pDoc = r.productId;
             const shopRef = r.shopId?._id || r.shopId || null;
@@ -1569,13 +1728,16 @@ async function listProductions(req, res, next) {
             const remainingQuantity = bInfo ? Number(bInfo.remainingQuantity.toFixed(2)) : outputQty;
             if (isPlantStaff) {
                 const safeProd = pDoc && typeof pDoc === 'object'
-                    ? { _id: pDoc._id, name: pDoc.name, sku: pDoc.sku, unit: pDoc.unit, purchasePrice: pDoc.purchasePrice }
+                    ? { _id: pDoc._id, name: pDoc.name, sku: pDoc.sku, unit: pDoc.unit }
                     : pDoc;
-                const { expectedSellingPrice: _esp, ...safeRow } = r;
+                const { expectedSellingPrice: _esp, productionCost: _pc, costPerUnit: _cpu, milkCostPerLitre: _mcpl, milkCost: _mc, otherCost: _oc, inputMaterials: rawMats, ...safeRow } = r;
+                const safeMats = Array.isArray(rawMats)
+                    ? rawMats.map(({ cost: _c, ...rest }) => rest)
+                    : [];
                 return {
                     ...safeRow,
+                    inputMaterials: safeMats,
                     productId: safeProd,
-                    costPerUnit,
                     milkPerUnit,
                     remainingQuantity,
                 };
@@ -1588,6 +1750,25 @@ async function listProductions(req, res, next) {
             const soldRevenue = Number((saleStats?.soldRevenue || 0).toFixed(2));
             const soldCost = Number((soldQty * costPerUnit).toFixed(2));
             const actualProfit = Number((soldRevenue - soldCost).toFixed(2));
+            if (isShopStaff) {
+                const safeProd = pDoc && typeof pDoc === 'object'
+                    ? { _id: pDoc._id, name: pDoc.name, sku: pDoc.sku, unit: pDoc.unit, defaultSellingPrice: pDoc.defaultSellingPrice, shopPrices: pDoc.shopPrices }
+                    : pDoc;
+                const { productionCost: _pc, costPerUnit: _cpu, milkCostPerLitre: _mcpl, milkCost: _mc, otherCost: _oc, inputMaterials: rawMats, ...safeRow } = r;
+                const safeMats = Array.isArray(rawMats)
+                    ? rawMats.map(({ cost: _c, ...rest }) => rest)
+                    : [];
+                return {
+                    ...safeRow,
+                    inputMaterials: safeMats,
+                    productId: safeProd,
+                    sellingPrice,
+                    milkPerUnit,
+                    remainingQuantity,
+                    soldQty,
+                    soldRevenue,
+                };
+            }
             return {
                 ...r,
                 sellingPrice,
@@ -1882,7 +2063,8 @@ async function createPurchase(req, res, next) {
         const supScopeFilter = {
             _id: data.supplierId,
             organizationId: req.scope.organizationId,
-            ...(locationType === 'SHOP' ? { shopId } : { plantId }),
+            isDeleted: { $ne: true },
+            ...(locationType === 'SHOP' ? { shopId } : { plantId, shopId: null }),
         };
         const supplier = await models_1.Supplier.findOne(supScopeFilter).lean();
         if (!supplier)

@@ -46,6 +46,8 @@ const stockTransferItemSchema = new mongoose_1.Schema({
     damagedQuantity: { type: Number, default: 0, min: 0 },
     shortageQuantity: { type: Number, default: 0, min: 0 },
     unitCost: { type: Number, default: 0, min: 0 },
+    unitRate: { type: Number, default: 0, min: 0 },
+    lineTotal: { type: Number, default: 0, min: 0 },
 }, { timestamps: true, collection: 'stockTransferItems' });
 stockTransferItemSchema.index({ stockTransferId: 1 });
 exports.StockTransferItem = mongoose_1.default.model('StockTransferItem', stockTransferItemSchema);

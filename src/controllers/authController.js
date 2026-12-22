@@ -510,7 +510,12 @@ async function changePassword(req, res, next) {
         user.passwordHash = await bcryptjs_1.default.hash(req.body.newPassword, 12);
         user.refreshTokens = [];
         await user.save();
-        return (0, apiResponse_1.sendSuccess)(res, null, 'Password updated successfully');
+        const actingScope = req.user.isImpersonating
+            ? { actingRole: req.user.role, plantId: req.user.plantId, shopId: req.user.shopId }
+            : undefined;
+        const { accessToken, refreshToken } = await issueSessionTokens(String(user._id), actingScope);
+        setRefreshCookie(res, refreshToken);
+        return (0, apiResponse_1.sendSuccess)(res, { accessToken, refreshToken }, 'Password updated successfully');
     }
     catch (err) {
         next(err);

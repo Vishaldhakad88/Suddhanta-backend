@@ -1,6 +1,9 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.receiveTransferSchema = exports.dispatchTransferSchema = exports.adjustStockSchema = void 0;
+exports.recordTransferPaymentSchema = exports.receiveTransferSchema = exports.dispatchTransferSchema = exports.adjustStockSchema = void 0;
 exports.listInventory = listInventory;
 exports.listStockMovements = listStockMovements;
 exports.getInventoryAlerts = getInventoryAlerts;
@@ -8,6 +11,8 @@ exports.adjustStock = adjustStock;
 exports.listTransfers = listTransfers;
 exports.dispatchTransfer = dispatchTransfer;
 exports.receiveTransfer = receiveTransfer;
+exports.recordTransferPaymentHandler = recordTransferPaymentHandler;
+const mongoose_1 = __importDefault(require("mongoose"));
 const zod_1 = require("zod");
 const models_1 = require("../models");
 const inventoryService_1 = require("../services/inventoryService");
@@ -31,13 +36,26 @@ exports.dispatchTransferSchema = zod_1.z.object({
     fromPlantId: zod_1.z.string().optional(),
     toShopId: zod_1.z.string().min(1),
     notes: zod_1.z.string().optional().default(''),
+    paidAmount: zod_1.z.coerce.number().min(0).optional().default(0),
+    paymentMethod: zod_1.z.enum(['CASH', 'ONLINE']).optional().default('CASH'),
+    paymentNote: zod_1.z.string().optional().default(''),
+    updateGala: zod_1.z.boolean().optional().default(false),
+    idempotencyKey: zod_1.z.string().optional(),
     items: zod_1.z
         .array(zod_1.z.object({
         productId: zod_1.z.string().min(1),
         quantity: zod_1.z.coerce.number().positive(),
+        unitRate: zod_1.z.preprocess((v) => (v === '' || v === null ? undefined : v), zod_1.z.coerce.number().min(0).optional()),
         batchNumber: zod_1.z.string().optional(),
     }))
         .min(1),
+});
+exports.recordTransferPaymentSchema = zod_1.z.object({
+    amount: zod_1.z.coerce.number().positive(),
+    paymentMethod: zod_1.z.enum(['CASH', 'ONLINE']).optional().default('CASH'),
+    note: zod_1.z.string().optional().default(''),
+    updateGala: zod_1.z.boolean().optional().default(false),
+    idempotencyKey: zod_1.z.string().optional(),
 });
 exports.receiveTransferSchema = zod_1.z.object({
     notes: zod_1.z.string().optional().default(''),
@@ -71,8 +89,8 @@ async function listInventory(req, res, next) {
         }
         if (req.query.productId)
             filter.productId = req.query.productId;
-        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
-        const productFields = isShopRole
+        const hideCost = [constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_STAFF].includes(req.user.role);
+        const productFields = hideCost
             ? 'name sku unit minStock defaultSellingPrice categoryId'
             : 'name sku unit minStock defaultSellingPrice purchasePrice categoryId';
         const items = await models_1.Inventory.find(filter)
@@ -81,7 +99,7 @@ async function listInventory(req, res, next) {
             .populate('shopId', 'name code')
             .sort({ expiryDate: 1, updatedAt: -1 })
             .lean();
-        const sanitizedItems = isShopRole
+        const sanitizedItems = hideCost
             ? items.map(({ costPrice, ...rest }) => rest)
             : items;
         return (0, apiResponse_1.sendSuccess)(res, sanitizedItems);
@@ -277,44 +295,104 @@ async function listTransfers(req, res, next) {
         const { page, limit, skip } = (0, apiResponse_1.parsePagination)(req.query);
         const filter = { organizationId: req.scope.organizationId };
         if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
-            filter.fromPlantId = req.scope.plantId;
+            filter.fromPlantId = new mongoose_1.default.Types.ObjectId(req.scope.plantId);
         }
         else if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
-            filter.toShopId = req.scope.shopId;
+            filter.toShopId = new mongoose_1.default.Types.ObjectId(req.scope.shopId);
         }
         else {
             if (req.query.fromPlantId)
-                filter.fromPlantId = req.query.fromPlantId;
+                filter.fromPlantId = new mongoose_1.default.Types.ObjectId(String(req.query.fromPlantId));
             if (req.query.toShopId)
-                filter.toShopId = req.query.toShopId;
+                filter.toShopId = new mongoose_1.default.Types.ObjectId(String(req.query.toShopId));
         }
+        const summaryFilter = { ...filter, organizationId: new mongoose_1.default.Types.ObjectId(req.scope.organizationId) };
         if (req.query.status)
             filter.status = req.query.status;
-        const [transfers, total] = await Promise.all([
+        if (req.query.paymentStatus)
+            filter.paymentStatus = req.query.paymentStatus;
+        const [transfers, total, summaryAgg, shopBalancesAgg] = await Promise.all([
             models_1.StockTransfer.find(filter)
                 .populate('fromPlantId', 'name code')
                 .populate('toShopId', 'name code')
                 .populate('dispatchedBy', 'name')
                 .populate('receivedBy', 'name')
+                .populate('payments.recordedBy', 'name role')
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
                 .lean(),
             models_1.StockTransfer.countDocuments(filter),
+            models_1.StockTransfer.aggregate([
+                { $match: summaryFilter },
+                {
+                    $group: {
+                        _id: null,
+                        totalTransfers: { $sum: 1 },
+                        totalAmount: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                        totalPaid: { $sum: { $ifNull: ['$paidAmount', 0] } },
+                        totalPending: { $sum: { $ifNull: ['$pendingAmount', 0] } },
+                    },
+                },
+            ]),
+            models_1.StockTransfer.aggregate([
+                { $match: summaryFilter },
+                {
+                    $group: {
+                        _id: { toShopId: '$toShopId', fromPlantId: '$fromPlantId' },
+                        challanCount: { $sum: 1 },
+                        totalAmount: { $sum: { $ifNull: ['$totalAmount', 0] } },
+                        totalPaid: { $sum: { $ifNull: ['$paidAmount', 0] } },
+                        totalPending: { $sum: { $ifNull: ['$pendingAmount', 0] } },
+                    },
+                },
+                { $lookup: { from: 'shops', localField: '_id.toShopId', foreignField: '_id', as: 'shop' } },
+                { $unwind: { path: '$shop', preserveNullAndEmptyArrays: true } },
+                { $lookup: { from: 'plants', localField: '_id.fromPlantId', foreignField: '_id', as: 'plant' } },
+                { $unwind: { path: '$plant', preserveNullAndEmptyArrays: true } },
+                {
+                    $project: {
+                        shopId: '$_id.toShopId',
+                        plantId: '$_id.fromPlantId',
+                        shopName: { $ifNull: ['$shop.name', 'Shop'] },
+                        shopCode: { $ifNull: ['$shop.code', ''] },
+                        plantName: { $ifNull: ['$plant.name', 'Plant'] },
+                        challanCount: 1,
+                        totalAmount: { $round: ['$totalAmount', 2] },
+                        totalPaid: { $round: ['$totalPaid', 2] },
+                        totalPending: { $round: ['$totalPending', 2] },
+                    },
+                },
+                { $sort: { totalPending: -1, totalAmount: -1 } },
+            ]),
         ]);
+        const hideUnitCost = [constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_STAFF].includes(req.user.role);
         const transferIds = transfers.map((t) => t._id);
         const items = await models_1.StockTransferItem.find({ stockTransferId: { $in: transferIds } })
+            .select(hideUnitCost ? '-unitCost' : undefined)
             .populate('productId', 'name sku unit')
             .lean();
         const enriched = transfers.map((t) => ({
             ...t,
+            totalAmount: Number((t.totalAmount || 0).toFixed(2)),
+            paidAmount: Number((t.paidAmount || 0).toFixed(2)),
+            pendingAmount: Number((t.pendingAmount || 0).toFixed(2)),
+            paymentStatus: t.paymentStatus || ((t.totalAmount || 0) <= 0 ? 'PAID' : 'UNPAID'),
             items: items.filter((i) => String(i.stockTransferId) === String(t._id)),
         }));
+        const sumRow = summaryAgg[0] || { totalTransfers: 0, totalAmount: 0, totalPaid: 0, totalPending: 0 };
         return (0, apiResponse_1.sendSuccess)(res, enriched, 'Transfers fetched', 200, {
             page,
             limit,
             total,
             totalPages: Math.ceil(total / limit),
+            summary: {
+                totalTransfers: sumRow.totalTransfers || 0,
+                totalAmount: Number((sumRow.totalAmount || 0).toFixed(2)),
+                totalPaid: Number((sumRow.totalPaid || 0).toFixed(2)),
+                totalPending: Number((sumRow.totalPending || 0).toFixed(2)),
+            },
+            shopBalances: shopBalancesAgg,
         });
     }
     catch (err) {
@@ -333,9 +411,25 @@ async function dispatchTransfer(req, res, next) {
             userId: req.user.id,
             userRole: req.user.role,
             notes: req.body.notes,
+            paidAmount: req.body.paidAmount,
+            paymentMethod: req.body.paymentMethod,
+            paymentNote: req.body.paymentNote,
+            updateGala: req.body.updateGala,
+            idempotencyKey: req.body.idempotencyKey,
             items: req.body.items,
         });
-        return (0, apiResponse_1.sendSuccess)(res, result, 'Stock transfer dispatched', 201);
+        const hideUnitCost = [constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_STAFF].includes(req.user.role);
+        const safeResult = hideUnitCost && result?.items
+            ? {
+                ...result,
+                items: result.items.map((it) => {
+                    const obj = typeof it.toObject === 'function' ? it.toObject() : { ...it };
+                    delete obj.unitCost;
+                    return obj;
+                }),
+            }
+            : result;
+        return (0, apiResponse_1.sendSuccess)(res, safeResult, 'Stock transfer dispatched', result.duplicatePrevented ? 200 : 201);
     }
     catch (err) {
         next(err);
@@ -361,7 +455,39 @@ async function receiveTransfer(req, res, next) {
             notes: req.body.notes,
             items: req.body.items,
         });
-        return (0, apiResponse_1.sendSuccess)(res, result, 'Stock transfer received and shop inventory updated');
+        const hideUnitCost = [constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_STAFF].includes(req.user.role);
+        const safeResult = hideUnitCost && result?.items
+            ? {
+                ...result,
+                items: result.items.map((it) => {
+                    const obj = typeof it.toObject === 'function' ? it.toObject() : { ...it };
+                    delete obj.unitCost;
+                    return obj;
+                }),
+            }
+            : result;
+        return (0, apiResponse_1.sendSuccess)(res, safeResult, 'Stock transfer received and shop inventory updated');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function recordTransferPaymentHandler(req, res, next) {
+    try {
+        const result = await (0, transferService_1.recordTransferPayment)({
+            organizationId: req.scope.organizationId,
+            transferId: String(req.params.id),
+            plantId: req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF ? req.scope.plantId : null,
+            shopId: req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF ? req.scope.shopId : null,
+            userId: req.user.id,
+            userRole: req.user.role,
+            amount: req.body.amount,
+            paymentMethod: req.body.paymentMethod,
+            note: req.body.note,
+            updateGala: req.body.updateGala,
+            idempotencyKey: req.body.idempotencyKey,
+        });
+        return (0, apiResponse_1.sendSuccess)(res, result.transfer, result.duplicatePrevented ? 'Payment already recorded' : 'Transfer payment recorded');
     }
     catch (err) {
         next(err);

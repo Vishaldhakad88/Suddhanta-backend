@@ -59,6 +59,7 @@ const galaTransactionSchema = new mongoose_1.Schema({
             'HANDOVER',
             'CLOSING_SNAPSHOT',
             'REVERSAL',
+            'TRANSFER_SETTLEMENT',
         ],
         required: true,
     },
