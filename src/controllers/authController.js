@@ -18,8 +18,10 @@ const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const crypto_1 = __importDefault(require("crypto"));
 const uuid_1 = require("uuid");
 const zod_1 = require("zod");
+const env_1 = require("../config/env");
 const models_1 = require("../models");
 const auditService_1 = require("../services/auditService");
+const emailService_1 = require("../services/emailService");
 const apiResponse_1 = require("../utils/apiResponse");
 const constants_1 = require("../utils/constants");
 const jwt_1 = require("../utils/jwt");
@@ -38,8 +40,12 @@ exports.forgotPasswordSchema = zod_1.z.object({
     email: zod_1.z.string().email(),
 });
 exports.resetPasswordSchema = zod_1.z.object({
-    token: zod_1.z.string().min(10),
+    token: zod_1.z.string().trim().min(10).optional(),
+    email: zod_1.z.string().trim().email().optional(),
+    otp: zod_1.z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit OTP sent to your email').optional(),
     newPassword: zod_1.z.string().min(6).max(100),
+}).refine((d) => Boolean(d.token || (d.email && d.otp)), {
+    message: 'Provide either a reset token or your email and 6-digit OTP',
 });
 exports.changePasswordSchema = zod_1.z.object({
     currentPassword: zod_1.z.string().min(1),
@@ -456,18 +462,48 @@ async function exitLocation(req, res, next) {
 }
 async function forgotPassword(req, res, next) {
     try {
+        const smtpReady = (0, env_1.isSmtpConfigured)();
+        const allowDevFallback = process.env.ALLOW_DEV_RESET_TOKEN === 'true' && env_1.env.nodeEnv === 'development';
+        if (!smtpReady && !allowDevFallback) {
+            return next(new apiResponse_1.AppError('Password reset email service is not configured yet. Please configure SMTP settings on the server.', 503, 'EMAIL_NOT_CONFIGURED'));
+        }
         const user = await models_1.User.findOne({ email: req.body.email.toLowerCase().trim(), isDeleted: false, isActive: true });
         if (!user) {
-            return (0, apiResponse_1.sendSuccess)(res, { emailSent: true }, 'If an account exists, reset instructions were generated');
+            return (0, apiResponse_1.sendSuccess)(res, { emailSent: true }, 'If an account exists with this email, a reset OTP and link have been sent');
         }
         const rawToken = crypto_1.default.randomBytes(24).toString('hex');
+        const otp = String(crypto_1.default.randomInt(100000, 1000000));
         user.resetPasswordTokenHash = (0, jwt_1.hashToken)(rawToken);
+        user.resetPasswordOtpHash = (0, jwt_1.hashToken)(`${user.email}:${otp}`);
         user.resetPasswordExpiresAt = new Date(Date.now() + 30 * 60 * 1000);
+        user.resetPasswordAttempts = 0;
         await user.save();
+        if (smtpReady) {
+            const baseClientUrl = String(env_1.env.clientUrl || 'http://localhost:5173').replace(/\/+$/, '');
+            const resetUrl = `${baseClientUrl}/forgot-password?token=${encodeURIComponent(rawToken)}`;
+            try {
+                await (0, emailService_1.sendPasswordResetEmail)({
+                    to: user.email,
+                    name: user.name,
+                    otp,
+                    resetUrl,
+                    expiresMinutes: 30,
+                });
+            }
+            catch (mailErr) {
+                console.error('Failed to send password reset email:', mailErr);
+                user.resetPasswordTokenHash = null;
+                user.resetPasswordOtpHash = null;
+                user.resetPasswordExpiresAt = null;
+                user.resetPasswordAttempts = 0;
+                await user.save();
+                return next(new apiResponse_1.AppError('Failed to send reset email. Please check SMTP email settings or try again later.', 502, 'EMAIL_SEND_FAILED'));
+            }
+        }
         return (0, apiResponse_1.sendSuccess)(res, {
-            emailSent: true,
-            ...(process.env.ALLOW_DEV_RESET_TOKEN === 'true' && process.env.NODE_ENV === 'development' ? { devResetToken: rawToken } : {}),
-        }, 'If an account exists, reset instructions were generated');
+            emailSent: smtpReady,
+            ...(allowDevFallback ? { devResetToken: rawToken, devOtp: otp } : {}),
+        }, 'If an account exists with this email, a reset OTP and link have been sent');
     }
     catch (err) {
         next(err);
@@ -475,19 +511,51 @@ async function forgotPassword(req, res, next) {
 }
 async function resetPassword(req, res, next) {
     try {
-        const tokenHash = (0, jwt_1.hashToken)(req.body.token);
-        const user = await models_1.User.findOne({
-            resetPasswordTokenHash: tokenHash,
-            resetPasswordExpiresAt: { $gt: new Date() },
-            isDeleted: false,
-            isActive: true,
-        }).select('+resetPasswordTokenHash +resetPasswordExpiresAt +passwordHash +refreshTokens');
-        if (!user) {
-            return next(new apiResponse_1.AppError('Invalid or expired password reset token', 400, 'INVALID_RESET_TOKEN'));
+        let user = null;
+        if (req.body.token) {
+            const tokenHash = (0, jwt_1.hashToken)(req.body.token);
+            user = await models_1.User.findOne({
+                resetPasswordTokenHash: tokenHash,
+                resetPasswordExpiresAt: { $gt: new Date() },
+                isDeleted: false,
+                isActive: true,
+            }).select('+resetPasswordTokenHash +resetPasswordOtpHash +resetPasswordExpiresAt +resetPasswordAttempts +passwordHash +refreshTokens');
+            if (!user) {
+                return next(new apiResponse_1.AppError('Invalid or expired password reset link or token', 400, 'INVALID_RESET_TOKEN'));
+            }
+        }
+        else {
+            const normalizedEmail = String(req.body.email || '').toLowerCase().trim();
+            const otp = String(req.body.otp || '').trim();
+            user = await models_1.User.findOne({
+                email: normalizedEmail,
+                resetPasswordExpiresAt: { $gt: new Date() },
+                isDeleted: false,
+                isActive: true,
+            }).select('+resetPasswordTokenHash +resetPasswordOtpHash +resetPasswordExpiresAt +resetPasswordAttempts +passwordHash +refreshTokens');
+            if (!user || !user.resetPasswordOtpHash) {
+                return next(new apiResponse_1.AppError('Invalid or expired reset OTP. Please request a new one.', 400, 'INVALID_RESET_OTP'));
+            }
+            if ((user.resetPasswordAttempts || 0) >= 5) {
+                user.resetPasswordTokenHash = null;
+                user.resetPasswordOtpHash = null;
+                user.resetPasswordExpiresAt = null;
+                user.resetPasswordAttempts = 0;
+                await user.save();
+                return next(new apiResponse_1.AppError('Too many incorrect OTP attempts. Please request a new OTP.', 400, 'OTP_ATTEMPTS_EXCEEDED'));
+            }
+            const expectedOtpHash = (0, jwt_1.hashToken)(`${normalizedEmail}:${otp}`);
+            if (expectedOtpHash !== user.resetPasswordOtpHash) {
+                user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+                await user.save();
+                return next(new apiResponse_1.AppError('Invalid OTP. Please check your email and try again.', 400, 'INVALID_RESET_OTP'));
+            }
         }
         user.passwordHash = await bcryptjs_1.default.hash(req.body.newPassword, 12);
         user.resetPasswordTokenHash = null;
+        user.resetPasswordOtpHash = null;
         user.resetPasswordExpiresAt = null;
+        user.resetPasswordAttempts = 0;
         user.refreshTokens = [];
         await user.save();
         return (0, apiResponse_1.sendSuccess)(res, null, 'Password reset successful. Please login.');

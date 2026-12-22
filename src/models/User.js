@@ -56,7 +56,9 @@ const userSchema = new mongoose_1.Schema({
     isDeleted: { type: Boolean, default: false },
     refreshTokens: { type: [refreshTokenSchema], default: [], select: false },
     resetPasswordTokenHash: { type: String, default: null, select: false },
+    resetPasswordOtpHash: { type: String, default: null, select: false },
     resetPasswordExpiresAt: { type: Date, default: null, select: false },
+    resetPasswordAttempts: { type: Number, default: 0, select: false },
     lastLoginAt: { type: Date, default: null },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'users' });

@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.env = void 0;
 exports.validateEnv = validateEnv;
 exports.isCloudinaryConfigured = isCloudinaryConfigured;
+exports.isSmtpConfigured = isSmtpConfigured;
 const dotenv_1 = __importDefault(require("dotenv"));
 const path_1 = __importDefault(require("path"));
 dotenv_1.default.config({ path: path_1.default.resolve(process.cwd(), '.env') });
@@ -22,6 +23,12 @@ exports.env = {
     cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || '',
     cloudinaryApiKey: process.env.CLOUDINARY_API_KEY || '',
     cloudinaryApiSecret: process.env.CLOUDINARY_API_SECRET || '',
+    smtpHost: process.env.SMTP_HOST || (process.env.SMTP_USER ? 'smtp.gmail.com' : ''),
+    smtpPort: Number(process.env.SMTP_PORT || 587),
+    smtpSecure: process.env.SMTP_SECURE === 'true' || Number(process.env.SMTP_PORT) === 465,
+    smtpUser: process.env.SMTP_USER || '',
+    smtpPass: process.env.SMTP_PASS || '',
+    smtpFrom: process.env.SMTP_FROM || (process.env.SMTP_USER ? `Suddhanta Dairy <${process.env.SMTP_USER}>` : ''),
     rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 900000),
     rateLimitMaxRequests: Number(process.env.RATE_LIMIT_MAX_REQUESTS || 1000),
 };
@@ -39,4 +46,7 @@ function validateEnv() {
 }
 function isCloudinaryConfigured() {
     return Boolean(exports.env.cloudinaryCloudName && exports.env.cloudinaryApiKey && exports.env.cloudinaryApiSecret);
+}
+function isSmtpConfigured() {
+    return Boolean(exports.env.smtpHost && exports.env.smtpUser && exports.env.smtpPass);
 }
