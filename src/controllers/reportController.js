@@ -607,6 +607,9 @@ async function exportReportFile(req, res, next) {
         const productIdFilter = req.query.productId && mongoose_1.default.Types.ObjectId.isValid(String(req.query.productId))
             ? new mongoose_1.default.Types.ObjectId(String(req.query.productId))
             : null;
+        const customerIdFilter = req.query.customerId && mongoose_1.default.Types.ObjectId.isValid(String(req.query.customerId))
+            ? new mongoose_1.default.Types.ObjectId(String(req.query.customerId))
+            : null;
         const searchStr = String(req.query.search || '').trim();
         const filter = {
             organizationId: orgId,
@@ -632,10 +635,31 @@ async function exportReportFile(req, res, next) {
             filter.plantId = new mongoose_1.default.Types.ObjectId(exportPlantId);
             orderExportFilter.assignedPlantId = new mongoose_1.default.Types.ObjectId(exportPlantId);
         }
+        const selectedCustomerDoc = customerIdFilter
+            ? await models_1.Customer.findOne({ _id: customerIdFilter, organizationId: orgId }).select('name phone').lean()
+            : null;
+        if (customerIdFilter) {
+            const custPhoneDigits = String(selectedCustomerDoc?.phone || '').replace(/\D/g, '');
+            const custPhoneRx = custPhoneDigits.length >= 10 ? (0, apiResponse_1.buildPhoneMatchRegex)(selectedCustomerDoc.phone) : null;
+            filter.$and = [
+                ...(filter.$and || []),
+                {
+                    $or: [
+                        { customerId: customerIdFilter },
+                        ...(custPhoneRx ? [{ customerId: null, customerPhone: custPhoneRx }] : []),
+                    ],
+                },
+            ];
+            orderExportFilter.customerId = customerIdFilter;
+        }
         if (searchStr) {
             const rx = new RegExp((0, apiResponse_1.escapeRegex)(searchStr), 'i');
-            filter.$or = [{ invoiceNumber: rx }, { customerName: rx }, { customerPhone: rx }];
+            filter.$and = [
+                ...(filter.$and || []),
+                { $or: [{ invoiceNumber: rx }, { customerName: rx }, { customerPhone: rx }] },
+            ];
             orderExportFilter.$and = [
+                ...(orderExportFilter.$and || []),
                 {
                     $or: [
                         { orderNumber: rx },
