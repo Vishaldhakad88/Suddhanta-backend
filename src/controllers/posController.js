@@ -226,7 +226,34 @@ async function listSales(req, res, next) {
                 { $sort: { totalAmount: -1 } },
             ]),
         ]);
-        return (0, apiResponse_1.sendSuccess)(res, sales, 'Sales fetched', 200, {
+        const saleIds = sales.map((s) => s._id);
+        const pageSaleItems = saleIds.length
+            ? await models_1.SaleItem.find({ saleId: { $in: saleIds } })
+                .select('saleId productName unit quantity unitPrice totalAmount')
+                .lean()
+            : [];
+        const itemsBySaleMap = new Map();
+        for (const it of pageSaleItems) {
+            const key = String(it.saleId);
+            const list = itemsBySaleMap.get(key) || [];
+            list.push({
+                productName: it.productName,
+                unit: it.unit || '',
+                quantity: Number(it.quantity || 0),
+                unitPrice: Number(it.unitPrice || 0),
+                totalAmount: Number(it.totalAmount || 0),
+            });
+            itemsBySaleMap.set(key, list);
+        }
+        const enrichedSales = sales.map((s) => {
+            const items = itemsBySaleMap.get(String(s._id)) || [];
+            return {
+                ...s,
+                items,
+                itemsSummaryText: items.map((i) => `${i.productName} (${i.quantity} ${i.unit})`).join(', '),
+            };
+        });
+        return (0, apiResponse_1.sendSuccess)(res, enrichedSales, 'Sales fetched', 200, {
             page,
             limit,
             total,
