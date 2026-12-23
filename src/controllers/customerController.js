@@ -316,6 +316,151 @@ async function findScopedCustomer(organizationId, customerId, req, loc) {
     }
     return models_1.Customer.findOne(query).lean();
 }
+async function fetchCustomerPurchaseAndLedgerHistory({ organizationId, loc, customer, startDate, endDate, sortAsc = false }) {
+    const isPlant = loc.locationType === 'PLANT';
+    const locObjId = new mongoose_1.default.Types.ObjectId(String(isPlant ? loc.plantId : loc.shopId));
+    const dateFilter = {};
+    if (startDate) {
+        const s = new Date(`${String(startDate).slice(0, 10)}T00:00:00.000+05:30`);
+        if (!Number.isNaN(s.getTime()))
+            dateFilter.$gte = s;
+    }
+    if (endDate) {
+        const e = new Date(`${String(endDate).slice(0, 10)}T23:59:59.999+05:30`);
+        if (!Number.isNaN(e.getTime()))
+            dateFilter.$lte = e;
+    }
+    const hasDateFilter = Object.keys(dateFilter).length > 0;
+    const phoneDigits = String(customer.phone || '').replace(/\D/g, '');
+    const phoneRegex = phoneDigits.length >= 10 ? (0, apiResponse_1.buildPhoneMatchRegex)(customer.phone) : null;
+    const saleMatch = {
+        organizationId,
+        ...(isPlant ? { plantId: locObjId } : { shopId: locObjId }),
+        status: 'COMPLETED',
+        $or: [
+            { customerId: customer._id },
+            ...(phoneRegex ? [{ customerId: null, customerPhone: phoneRegex }] : []),
+        ],
+        ...(hasDateFilter ? { createdAt: dateFilter } : {}),
+    };
+    const orderMatch = {
+        organizationId,
+        customerId: customer._id,
+        ...(isPlant ? { assignedPlantId: locObjId } : { assignedShopId: locObjId }),
+        orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+        ...(hasDateFilter ? { createdAt: dateFilter } : {}),
+    };
+    const sortDir = sortAsc ? 1 : -1;
+    const [entries, sales, orders] = await Promise.all([
+        models_1.CustomerLedger.find({
+            organizationId,
+            ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
+            customerId: customer._id,
+            ...(hasDateFilter ? { createdAt: dateFilter } : {}),
+        })
+            .sort({ createdAt: sortDir })
+            .lean(),
+        models_1.Sale.find(saleMatch).sort({ createdAt: sortDir }).lean(),
+        models_1.Order.find(orderMatch).sort({ createdAt: sortDir }).lean(),
+    ]);
+    const saleIds = sales.map((s) => s._id);
+    const orderIds = orders.map((o) => o._id);
+    const [saleItems, orderItems] = await Promise.all([
+        saleIds.length ? models_1.SaleItem.find({ saleId: { $in: saleIds } }).lean() : Promise.resolve([]),
+        orderIds.length ? models_1.OrderItem.find({ orderId: { $in: orderIds } }).lean() : Promise.resolve([]),
+    ]);
+    const saleItemsMap = new Map();
+    const productAggMap = new Map();
+    const accumulateProduct = (it, refKey) => {
+        const pid = String(it.productId || it.productName);
+        const cur = productAggMap.get(pid) || {
+            productId: pid,
+            productName: it.productName,
+            unit: it.unit || '',
+            totalQuantity: 0,
+            totalAmount: 0,
+            refs: new Set(),
+        };
+        cur.totalQuantity = Number((cur.totalQuantity + Number(it.quantity || 0)).toFixed(2));
+        cur.totalAmount = Number((cur.totalAmount + Number(it.totalAmount || 0)).toFixed(2));
+        cur.refs.add(refKey);
+        productAggMap.set(pid, cur);
+    };
+    for (const it of saleItems) {
+        const key = String(it.saleId);
+        const list = saleItemsMap.get(key) || [];
+        list.push({
+            productName: it.productName,
+            unit: it.unit || '',
+            quantity: it.quantity,
+            unitPrice: it.unitPrice,
+            totalAmount: it.totalAmount,
+        });
+        saleItemsMap.set(key, list);
+        accumulateProduct(it, `SALE:${key}`);
+    }
+    const orderItemsMap = new Map();
+    for (const it of orderItems) {
+        const key = String(it.orderId);
+        const list = orderItemsMap.get(key) || [];
+        list.push({
+            productName: it.productName,
+            unit: it.unit || '',
+            quantity: it.quantity,
+            unitPrice: it.unitPrice,
+            totalAmount: it.totalAmount,
+        });
+        orderItemsMap.set(key, list);
+        accumulateProduct(it, `ORD:${key}`);
+    }
+    const productSummary = [...productAggMap.values()]
+        .map(({ refs, ...rest }) => ({ ...rest, billsCount: refs.size }))
+        .sort((a, b) => b.totalAmount - a.totalAmount);
+    const purchaseHistory = [
+        ...sales.map((s) => {
+            const items = saleItemsMap.get(String(s._id)) || [];
+            return {
+                id: String(s._id),
+                source: 'POS',
+                date: s.createdAt,
+                referenceNumber: s.invoiceNumber,
+                paymentMethod: s.paymentMethod,
+                totalAmount: s.totalAmount,
+                paidAmount: s.paidAmount,
+                creditAmount: s.creditAmount,
+                items,
+                itemsSummaryText: items.map((i) => `${i.productName} (${i.quantity} ${i.unit})`).join(', '),
+            };
+        }),
+        ...orders.map((o) => {
+            const items = orderItemsMap.get(String(o._id)) || [];
+            return {
+                id: String(o._id),
+                source: 'ONLINE',
+                date: o.createdAt,
+                referenceNumber: o.orderNumber,
+                paymentMethod: `${o.paymentMethod} (${o.paymentStatus})`,
+                totalAmount: o.totalAmount,
+                paidAmount: ['PAID', 'VERIFIED'].includes(o.paymentStatus) ? o.totalAmount : 0,
+                creditAmount: 0,
+                items,
+                itemsSummaryText: items.map((i) => `${i.productName} (${i.quantity} ${i.unit})`).join(', '),
+            };
+        }),
+    ].sort((a, b) => (sortAsc ? 1 : -1) * (new Date(a.date).getTime() - new Date(b.date).getTime()));
+    const enrichedEntries = entries.map((e) => {
+        if (e.referenceType === 'SALE' && e.referenceId) {
+            const items = saleItemsMap.get(String(e.referenceId)) || [];
+            return {
+                ...e,
+                items,
+                itemsSummaryText: items.map((i) => `${i.productName} (${i.quantity} ${i.unit})`).join(', '),
+            };
+        }
+        return e;
+    });
+    return { entries: enrichedEntries, productSummary, purchaseHistory };
+}
 async function getCustomerLedger(req, res, next) {
     try {
         const loc = resolveLedgerLocation(req);
@@ -338,13 +483,14 @@ async function getCustomerLedger(req, res, next) {
             : req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF
                 ? { ...customer, plantAccounts: (customer.plantAccounts || []).filter((a) => String(a.plantId) === String(loc.plantId)), shopAccounts: [] }
                 : customer;
-        const entries = await models_1.CustomerLedger.find({
+        const { entries, productSummary, purchaseHistory } = await fetchCustomerPurchaseAndLedgerHistory({
             organizationId: req.scope.organizationId,
-            ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
-            customerId: customer._id,
-        })
-            .sort({ createdAt: -1 })
-            .lean();
+            loc,
+            customer,
+            startDate: req.query.startDate,
+            endDate: req.query.endDate,
+            sortAsc: false,
+        });
         const totalPurchase = Number(entries.reduce((s, e) => {
             if (e.entryType === 'SALE_CREDIT' || e.entryType === 'OPENING')
                 return s + e.debitAmount;
@@ -361,16 +507,21 @@ async function getCustomerLedger(req, res, next) {
                 return s + e.creditAmount;
             return s;
         }, 0).toFixed(2));
+        const totalBillsValue = Number(purchaseHistory.reduce((s, p) => s + Number(p.totalAmount || 0), 0).toFixed(2));
         return (0, apiResponse_1.sendSuccess)(res, {
             customer: safeCustomer,
             shopAccount,
             summary: {
                 totalPurchase,
                 totalPaid,
+                totalBillsValue,
+                totalBillsCount: purchaseHistory.length,
                 outstanding: shopAccount.currentOutstanding,
                 dueBalance: Number(Math.max(0, shopAccount.currentOutstanding || 0).toFixed(2)),
                 advanceBalance: Number(Math.max(0, -(shopAccount.currentOutstanding || 0)).toFixed(2)),
             },
+            productSummary,
+            purchaseHistory,
             entries,
         });
     }
@@ -471,29 +622,39 @@ async function downloadLedgerPdf(req, res, next) {
     try {
         const loc = resolveLedgerLocation(req);
         const isPlant = loc.locationType === 'PLANT';
-        const [customer, locDoc, entries] = await Promise.all([
+        const [customer, locDoc] = await Promise.all([
             findScopedCustomer(req.scope.organizationId, req.params.id, req, loc),
             isPlant ? models_1.Plant.findById(loc.plantId).lean() : models_1.Shop.findById(loc.shopId).lean(),
-            models_1.CustomerLedger.find({
-                organizationId: req.scope.organizationId,
-                ...(isPlant ? { plantId: loc.plantId } : { shopId: loc.shopId }),
-                customerId: req.params.id,
-            }).sort({ createdAt: 1 }),
         ]);
         if (!customer)
             return next(new apiResponse_1.AppError('Customer not found', 404, 'CUSTOMER_NOT_FOUND'));
+        const { entries, productSummary, purchaseHistory } = await fetchCustomerPurchaseAndLedgerHistory({
+            organizationId: req.scope.organizationId,
+            loc,
+            customer,
+            startDate: req.query.startDate,
+            endDate: req.query.endDate,
+            sortAsc: true,
+        });
         const acc = isPlant
             ? (customer.plantAccounts || []).find((a) => String(a.plantId) === String(loc.plantId))
             : (customer.shopAccounts || []).find((a) => String(a.shopId) === String(loc.shopId));
+        const periodLabel = req.query.startDate || req.query.endDate
+            ? `${req.query.startDate || 'Start'} to ${req.query.endDate || 'Today'}`
+            : 'All Recorded Dates';
         const pdf = await (0, pdfGenerator_1.buildLedgerStatementPdfBuffer)({
             shopName: locDoc?.name || (isPlant ? 'Suddhanta Dairy Plant' : 'Suddhanta Dairy Shop'),
             customerName: customer.name,
             customerPhone: customer.phone,
             outstanding: acc?.currentOutstanding || 0,
+            periodLabel,
+            productSummary,
+            purchaseHistory,
             entries,
         });
+        const safePhone = String(customer.phone || customer._id).replace(/[^a-zA-Z0-9._-]/g, '-');
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename=ledger-${customer.phone}.pdf`);
+        res.setHeader('Content-Disposition', `attachment; filename="ledger-${safePhone}.pdf"`);
         return res.send(pdf);
     }
     catch (err) {

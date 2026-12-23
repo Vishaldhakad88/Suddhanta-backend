@@ -313,7 +313,7 @@ async function getShopDashboard(req, res, next) {
             ]),
             models_1.Product.find({ organizationId: orgId, isDeleted: false, sectionTag: 'FRESH_MILK' }).select('_id').lean(),
             models_1.Supplier.aggregate([
-                { $match: { organizationId: orgId, shopId, supplierType: 'FARMER', isDeleted: { $ne: true } } },
+                { $match: { organizationId: orgId, shopId, supplierType: 'FARMER', isDeleted: { $ne: true }, currentPayable: { $gt: 0 } } },
                 { $group: { _id: null, totalDue: { $sum: '$currentPayable' } } },
             ]),
             models_1.SaleItem.aggregate([

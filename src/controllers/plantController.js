@@ -369,7 +369,7 @@ async function getPlantDashboard(req, res, next) {
             models_1.GalaAccount.find({ organizationId: orgId, locationType: 'PLANT', plantId }).lean(),
             getLocationAvailableMilkLitres(orgId, { locationType: 'PLANT', plantId, shopId: null }, null),
             models_1.Supplier.aggregate([
-                { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), supplierType: 'FARMER', isDeleted: { $ne: true } } },
+                { $match: { organizationId: new mongoose_1.default.Types.ObjectId(orgId), plantId: new mongoose_1.default.Types.ObjectId(plantId), supplierType: 'FARMER', isDeleted: { $ne: true }, currentPayable: { $gt: 0 } } },
                 { $group: { _id: null, totalDue: { $sum: '$currentPayable' } } },
             ]),
             models_1.Order.countDocuments({ organizationId: new mongoose_1.default.Types.ObjectId(orgId), assignedPlantId: new mongoose_1.default.Types.ObjectId(plantId) }),
@@ -574,6 +574,8 @@ async function listSuppliers(req, res, next) {
             const purchaseDue = Number(((pr?.total || 0) - (pr?.paid || 0)).toFixed(2));
             const totalPaid = Number(((c?.spotPaid || 0) + (st?.settledPaid || 0)).toFixed(2));
             const pendingBalance = Number((opening + totalEarned + purchaseDue - totalPaid).toFixed(2));
+            const payableDue = Number(Math.max(0, pendingBalance).toFixed(2));
+            const advanceGiven = Number(Math.max(0, -pendingBalance).toFixed(2));
             return {
                 ...s,
                 stats: {
@@ -582,6 +584,8 @@ async function listSuppliers(req, res, next) {
                     totalEarned,
                     totalPaid,
                     pendingBalance,
+                    payableDue,
+                    advanceGiven,
                 },
             };
         });
@@ -777,6 +781,8 @@ async function getFarmerLedger(req, res, next) {
         const openingBalance = Number(supplier.openingBalance || 0);
         const purchaseDue = Number(((purchaseAgg[0]?.total || 0) - (purchaseAgg[0]?.paid || 0)).toFixed(2));
         const pendingBalance = Number((openingBalance + totalEarned + purchaseDue - totalPaid).toFixed(2));
+        const payableDue = Number(Math.max(0, pendingBalance).toFixed(2));
+        const advanceGiven = Number(Math.max(0, -pendingBalance).toFixed(2));
         return (0, apiResponse_1.sendSuccess)(res, {
             supplier,
             summary: {
@@ -787,6 +793,8 @@ async function getFarmerLedger(req, res, next) {
                 totalEarned,
                 totalPaid,
                 pendingBalance,
+                payableDue,
+                advanceGiven,
             },
             collections,
             payments,
@@ -838,13 +846,13 @@ async function settleFarmerPayment(req, res, next) {
             ]);
             const purchaseDue = (purchaseAgg[0]?.total || 0) - (purchaseAgg[0]?.paid || 0);
             const pending = Number(((supplier.openingBalance || 0) + (acceptedAgg[0]?.earned || 0) + purchaseDue - ((acceptedAgg[0]?.spotPaid || 0) + (settledAgg[0]?.paid || 0))).toFixed(2));
-            if (pending <= 0) {
-                throw new apiResponse_1.AppError('No pending balance due to this farmer', 400, 'NO_PENDING_BALANCE');
-            }
-            if (amount > pending + 0.01) {
-                throw new apiResponse_1.AppError(`Payment amount (Rs.${amount}) cannot exceed pending balance (Rs.${pending})`, 400, 'EXCEEDS_PENDING');
-            }
+            const nextBalance = Number((pending - amount).toFixed(2));
             const galaType = paymentMethod === 'CASH' ? constants_1.GALA_TYPES.CASH_GALA : constants_1.GALA_TYPES.ONLINE_GALA;
+            const defaultPayNote = nextBalance < 0
+                ? (pending > 0
+                    ? `Farmer settlement + Advance ₹${Math.abs(nextBalance).toFixed(2)} (${supplier.name})`
+                    : `Advance paid to farmer (${supplier.name})`)
+                : `Farmer milk settlement (${supplier.name})`;
             const [payment] = await models_1.Payment.create([
                 {
                     organizationId: req.scope.organizationId,
@@ -860,7 +868,7 @@ async function settleFarmerPayment(req, res, next) {
                     amount,
                     status: 'COMPLETED',
                     galaType,
-                    notes: notes || `Farmer milk settlement (${supplier.name})`,
+                    notes: notes || defaultPayNote,
                     createdBy: req.user.id,
                 },
             ], session ? { session } : undefined);
@@ -876,10 +884,10 @@ async function settleFarmerPayment(req, res, next) {
                 amount,
                 referenceType: 'FARMER_SETTLEMENT',
                 referenceId: String(payment._id),
-                reason: `Farmer payout: ${supplier.name} (${paymentMethod})`,
+                reason: nextBalance < 0 ? `Farmer payout / advance: ${supplier.name} (${paymentMethod})` : `Farmer payout: ${supplier.name} (${paymentMethod})`,
                 createdBy: req.user.id,
             }, session);
-            supplier.currentPayable = Math.max(0, Number((pending - amount).toFixed(2)));
+            supplier.currentPayable = nextBalance;
             await supplier.save(session ? { session } : undefined);
             await (0, auditService_1.recordAuditLog)({
                 organizationId: req.scope.organizationId,
@@ -1296,7 +1304,7 @@ async function syncSupplierPayable(supplierId, session) {
     const milkSpotPaid = acceptedAgg[0]?.spotPaid || 0;
     const settlements = settledAgg[0]?.paid || 0;
     const purchaseDue = (purchaseAgg[0]?.total || 0) - (purchaseAgg[0]?.paid || 0);
-    supplier.currentPayable = Math.max(0, Number((opening + milkEarned + purchaseDue - milkSpotPaid - settlements).toFixed(2)));
+    supplier.currentPayable = Number((opening + milkEarned + purchaseDue - milkSpotPaid - settlements).toFixed(2));
     await supplier.save(session ? { session } : undefined);
 }
 function buildScopedMilkCollectionFilter(req) {
@@ -1695,7 +1703,7 @@ async function listProductions(req, res, next) {
         ]);
         const prodIds = rows.map((r) => r._id);
         const batchNumbers = [...new Set(rows.map((r) => r.batchNumber).filter(Boolean))];
-        const [batches, batchSalesAgg] = prodIds.length
+        const [batches, batchSalesAgg, batchOrderMovements] = prodIds.length
             ? await Promise.all([
                 models_1.ProductionBatch.find({ productionId: { $in: prodIds } })
                     .select('productionId initialQuantity remainingQuantity costPerUnit')
@@ -1706,7 +1714,6 @@ async function listProductions(req, res, next) {
                             organizationId: new mongoose_1.default.Types.ObjectId(req.scope.organizationId),
                             batchNumber: { $in: batchNumbers },
                             ...(filter.shopId ? { shopId: new mongoose_1.default.Types.ObjectId(filter.shopId) } : {}),
-                            ...(filter.plantId && !filter.shopId ? { plantId: new mongoose_1.default.Types.ObjectId(filter.plantId) } : {}),
                         },
                     },
                     { $lookup: { from: 'sales', localField: 'saleId', foreignField: '_id', as: 'sale' } },
@@ -1720,10 +1727,63 @@ async function listProductions(req, res, next) {
                         },
                     },
                 ]),
+                models_1.StockMovement.find({
+                    organizationId: req.scope.organizationId,
+                    batchNumber: { $in: batchNumbers },
+                    movementType: 'ORDER_COMMIT',
+                    referenceType: 'ORDER',
+                    quantityChange: { $lt: 0 },
+                    ...(filter.shopId ? { shopId: filter.shopId } : {}),
+                })
+                    .select('productId batchNumber quantityChange referenceId')
+                    .lean(),
             ])
-            : [[], []];
+            : [[], [], []];
         const batchMap = new Map(batches.map((b) => [String(b.productionId), b]));
-        const saleByBatchMap = new Map(batchSalesAgg.map((s) => [`${String(s._id.productId)}:${s._id.batchNumber}`, s]));
+        const saleByBatchMap = new Map();
+        for (const s of batchSalesAgg) {
+            const key = `${String(s._id.productId)}:${s._id.batchNumber}`;
+            saleByBatchMap.set(key, {
+                soldQty: Number(s.soldQty || 0),
+                soldRevenue: Number(s.soldRevenue || 0),
+                posSoldQty: Number(s.soldQty || 0),
+                onlineSoldQty: 0,
+            });
+        }
+        if (batchOrderMovements.length) {
+            const orderIds = [...new Set(batchOrderMovements.map((m) => String(m.referenceId)).filter(Boolean))];
+            const orderItems = orderIds.length
+                ? await models_1.OrderItem.find({ orderId: { $in: orderIds } })
+                    .select('orderId productId quantity unitPrice totalAmount')
+                    .lean()
+                : [];
+            const orderUnitPriceMap = new Map();
+            for (const oi of orderItems) {
+                const key = `${String(oi.orderId)}:${String(oi.productId)}`;
+                const prev = orderUnitPriceMap.get(key) || { qty: 0, amount: 0, unitPrice: Number(oi.unitPrice || 0) };
+                prev.qty += Number(oi.quantity || 0);
+                prev.amount += Number(oi.totalAmount || 0);
+                if (!prev.unitPrice && oi.unitPrice)
+                    prev.unitPrice = Number(oi.unitPrice);
+                orderUnitPriceMap.set(key, prev);
+            }
+            for (const m of batchOrderMovements) {
+                const qty = Math.abs(Number(m.quantityChange || 0));
+                if (qty <= 0)
+                    continue;
+                const priceInfo = orderUnitPriceMap.get(`${String(m.referenceId)}:${String(m.productId)}`);
+                const effectiveRate = priceInfo && priceInfo.qty > 0
+                    ? priceInfo.amount / priceInfo.qty
+                    : (priceInfo?.unitPrice || 0);
+                const rev = qty * effectiveRate;
+                const key = `${String(m.productId)}:${m.batchNumber}`;
+                const cur = saleByBatchMap.get(key) || { soldQty: 0, soldRevenue: 0, posSoldQty: 0, onlineSoldQty: 0 };
+                cur.soldQty += qty;
+                cur.soldRevenue += rev;
+                cur.onlineSoldQty += qty;
+                saleByBatchMap.set(key, cur);
+            }
+        }
         const isPlantStaff = req.user.role === constants_1.ROLES.PLANT_STAFF;
         const isShopStaff = req.user.role === constants_1.ROLES.SHOP_STAFF;
         const enrichedRows = rows.map((r) => {
@@ -1765,6 +1825,8 @@ async function listProductions(req, res, next) {
             const saleStats = pDoc && pDoc._id ? saleByBatchMap.get(`${String(pDoc._id)}:${r.batchNumber}`) : null;
             const soldQty = Number((saleStats?.soldQty || 0).toFixed(2));
             const soldRevenue = Number((saleStats?.soldRevenue || 0).toFixed(2));
+            const posSoldQty = Number((saleStats?.posSoldQty || 0).toFixed(2));
+            const onlineSoldQty = Number((saleStats?.onlineSoldQty || 0).toFixed(2));
             const soldCost = Number((soldQty * costPerUnit).toFixed(2));
             const actualProfit = Number((soldRevenue - soldCost).toFixed(2));
             if (isShopStaff) {
@@ -1797,6 +1859,8 @@ async function listProductions(req, res, next) {
                 remainingQuantity,
                 soldQty,
                 soldRevenue,
+                posSoldQty,
+                onlineSoldQty,
                 soldCost,
                 actualProfit,
             };

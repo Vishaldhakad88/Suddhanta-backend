@@ -98,39 +98,128 @@ function buildLedgerStatementPdfBuffer(params) {
         doc.on('data', (c) => chunks.push(c));
         doc.on('end', () => resolve(Buffer.concat(chunks)));
         doc.on('error', reject);
-        doc.fillColor('#166534').fontSize(18).font('Helvetica-Bold').text('SUDDHANTA DAIRY — CUSTOMER LEDGER STATEMENT');
-        doc.fillColor('#1F2937').fontSize(10).font('Helvetica').text(`Shop: ${params.shopName}`);
-        doc.text(`Customer: ${params.customerName} (${params.customerPhone})`);
-        doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`);
-        const balVal = Number(params.outstanding || 0);
-        doc.font('Helvetica-Bold').text(balVal < 0
-            ? `Current Advance Balance (Pre-Paid): Rs.${Math.abs(balVal).toFixed(2)}`
-            : `Current Outstanding Balance: Rs.${balVal.toFixed(2)}`);
-        doc.moveDown(1);
-        let y = doc.y;
-        doc.rect(40, y, 515, 22).fill('#F0FDF4');
-        doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(9);
-        doc.text('Date', 45, y + 6, { width: 85 });
-        doc.text('Type', 135, y + 6, { width: 90 });
-        doc.text('Note', 230, y + 6, { width: 130 });
-        doc.text('Debit', 365, y + 6, { width: 60, align: 'right' });
-        doc.text('Credit', 430, y + 6, { width: 60, align: 'right' });
-        doc.text('Balance', 495, y + 6, { width: 55, align: 'right' });
-        y += 28;
-        doc.font('Helvetica').fontSize(8.5).fillColor('#1F2937');
-        for (const entry of params.entries) {
-            if (y > 750) {
+        const ensureSpace = (needed = 40) => {
+            if (doc.y + needed > 780) {
                 doc.addPage();
-                y = 40;
+                doc.y = 40;
             }
-            doc.text(new Date(entry.createdAt).toLocaleDateString('en-IN'), 45, y, { width: 85 });
-            doc.text(entry.entryType, 135, y, { width: 90 });
-            doc.text(entry.note || entry.referenceType || '-', 230, y, { width: 130 });
-            doc.text(entry.debitAmount ? `Rs.${entry.debitAmount.toFixed(2)}` : '-', 365, y, { width: 60, align: 'right' });
-            doc.text(entry.creditAmount ? `Rs.${entry.creditAmount.toFixed(2)}` : '-', 430, y, { width: 60, align: 'right' });
+        };
+        doc.fillColor('#166534').fontSize(17).font('Helvetica-Bold').text('SUDDHANTA DAIRY — CUSTOMER STATEMENT & ITEM HISTORY');
+        doc.fillColor('#1F2937').fontSize(9.5).font('Helvetica').text(`Location: ${params.shopName}`);
+        doc.text(`Customer: ${params.customerName} (${params.customerPhone})`);
+        doc.text(`Period: ${params.periodLabel || 'All Recorded Dates'}  |  Generated: ${new Date().toLocaleString('en-IN')}`);
+        const balVal = Number(params.outstanding || 0);
+        doc.font('Helvetica-Bold').fillColor(balVal < 0 ? '#166534' : balVal > 0 ? '#B91C1C' : '#1F2937').text(
+            balVal < 0
+                ? `Current Advance Balance (Pre-Paid): Rs.${Math.abs(balVal).toFixed(2)}`
+                : `Current Outstanding Balance: Rs.${balVal.toFixed(2)}`
+        );
+        doc.moveDown(0.8);
+
+        const productSummary = Array.isArray(params.productSummary) ? params.productSummary : [];
+        if (productSummary.length > 0) {
+            ensureSpace(65);
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Product-wise Total Purchased', 40, doc.y);
+            doc.moveDown(0.3);
+            const pTop = doc.y;
+            doc.rect(40, pTop, 515, 20).fill('#14532D');
+            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8.5);
+            doc.text('Product', 46, pTop + 6, { width: 220 });
+            doc.text('Total Quantity', 270, pTop + 6, { width: 110, align: 'right' });
+            doc.text('Bills', 385, pTop + 6, { width: 55, align: 'right' });
+            doc.text('Total Amount', 445, pTop + 6, { width: 102, align: 'right' });
+            doc.y = pTop + 24;
+            for (let idx = 0; idx < productSummary.length; idx += 1) {
+                const p = productSummary[idx];
+                const rowH = Math.max(17, doc.heightOfString(String(p.productName || '-'), { width: 220 }) + 5);
+                ensureSpace(rowH);
+                const rowY = doc.y;
+                if (idx % 2 === 1) {
+                    doc.rect(40, rowY - 2, 515, rowH).fill('#F8FAFC');
+                }
+                doc.fillColor('#1F2937').font('Helvetica').fontSize(8.5);
+                doc.text(String(p.productName || '-'), 46, rowY, { width: 220 });
+                doc.font('Helvetica-Bold').text(`${p.totalQuantity} ${p.unit}`, 270, rowY, { width: 110, align: 'right' });
+                doc.font('Helvetica').text(String(p.billsCount || 0), 385, rowY, { width: 55, align: 'right' });
+                doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(p.totalAmount || 0).toFixed(2)}`, 445, rowY, { width: 102, align: 'right' });
+                doc.y = rowY + rowH;
+            }
+            doc.moveDown(0.8);
+        }
+
+        const purchaseHistory = Array.isArray(params.purchaseHistory) ? params.purchaseHistory : [];
+        if (purchaseHistory.length > 0) {
+            ensureSpace(70);
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Date-wise Item Purchase History', 40, doc.y);
+            doc.moveDown(0.3);
+            const drawHistHeader = () => {
+                const hTop = doc.y;
+                doc.rect(40, hTop, 515, 20).fill('#F0FDF4');
+                doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8.5);
+                doc.text('Date', 45, hTop + 6, { width: 72 });
+                doc.text('Bill / Order #', 120, hTop + 6, { width: 85 });
+                doc.text('Items Taken', 210, hTop + 6, { width: 210 });
+                doc.text('Mode', 425, hTop + 6, { width: 55 });
+                doc.text('Total', 485, hTop + 6, { width: 65, align: 'right' });
+                doc.y = hTop + 24;
+            };
+            drawHistHeader();
+            for (const ph of purchaseHistory) {
+                const itemsText = ph.itemsSummaryText || '-';
+                doc.font('Helvetica').fontSize(8);
+                const rowH = Math.max(17, doc.heightOfString(itemsText, { width: 210 }) + 5);
+                if (doc.y + rowH > 780) {
+                    doc.addPage();
+                    doc.y = 40;
+                    drawHistHeader();
+                }
+                const rowY = doc.y;
+                doc.fillColor('#1F2937').font('Helvetica').fontSize(8);
+                doc.text(new Date(ph.date).toLocaleDateString('en-IN'), 45, rowY, { width: 72 });
+                doc.font('Helvetica-Bold').text(String(ph.referenceNumber || '-'), 120, rowY, { width: 85 });
+                doc.font('Helvetica').text(itemsText, 210, rowY, { width: 210 });
+                doc.text(String(ph.paymentMethod || '-'), 425, rowY, { width: 55 });
+                doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(ph.totalAmount || 0).toFixed(2)}`, 485, rowY, { width: 65, align: 'right' });
+                doc.y = rowY + rowH;
+            }
+            doc.moveDown(0.8);
+        }
+
+        ensureSpace(70);
+        doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Accounting Ledger (Debit / Credit)', 40, doc.y);
+        doc.moveDown(0.3);
+        const drawLedgerHeader = () => {
+            const topY = doc.y;
+            doc.rect(40, topY, 515, 22).fill('#F0FDF4');
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8.5);
+            doc.text('Date', 45, topY + 6, { width: 72 });
+            doc.text('Type', 120, topY + 6, { width: 72 });
+            doc.text('Note & Items', 196, topY + 6, { width: 174 });
+            doc.text('Debit', 372, topY + 6, { width: 58, align: 'right' });
+            doc.text('Credit', 432, topY + 6, { width: 58, align: 'right' });
+            doc.text('Balance', 492, topY + 6, { width: 58, align: 'right' });
+            doc.y = topY + 26;
+        };
+        drawLedgerHeader();
+        for (const entry of params.entries) {
+            const noteText = entry.itemsSummaryText ? `${entry.note || ''} — ${entry.itemsSummaryText}` : (entry.note || entry.referenceType || '-');
+            doc.font('Helvetica').fontSize(8);
+            const rowH = Math.max(17, doc.heightOfString(noteText, { width: 174 }) + 5);
+            if (doc.y + rowH > 780) {
+                doc.addPage();
+                doc.y = 40;
+                drawLedgerHeader();
+            }
+            const y = doc.y;
+            doc.fillColor('#1F2937').font('Helvetica').fontSize(8);
+            doc.text(new Date(entry.createdAt).toLocaleDateString('en-IN'), 45, y, { width: 72 });
+            doc.text(entry.entryType, 120, y, { width: 72 });
+            doc.text(noteText, 196, y, { width: 174 });
+            doc.text(entry.debitAmount ? `Rs.${entry.debitAmount.toFixed(2)}` : '-', 372, y, { width: 58, align: 'right' });
+            doc.text(entry.creditAmount ? `Rs.${entry.creditAmount.toFixed(2)}` : '-', 432, y, { width: 58, align: 'right' });
             const bal = Number(entry.balanceAfter || 0);
-            doc.text(`Rs.${Math.abs(bal).toFixed(2)}${bal < 0 ? ' Adv' : bal > 0 ? ' Due' : ''}`, 495, y, { width: 55, align: 'right' });
-            y += 18;
+            doc.text(`Rs.${Math.abs(bal).toFixed(2)}${bal < 0 ? ' Adv' : bal > 0 ? ' Due' : ''}`, 492, y, { width: 58, align: 'right' });
+            doc.y = y + rowH;
         }
         doc.end();
     });
