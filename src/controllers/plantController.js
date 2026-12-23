@@ -16,6 +16,7 @@ exports.downloadFarmerLedgerPdf = downloadFarmerLedgerPdf;
 exports.settleFarmerPayment = settleFarmerPayment;
 exports.deleteFarmerPayment = deleteFarmerPayment;
 exports.listMilkCollections = listMilkCollections;
+exports.downloadMilkCollectionsPdf = downloadMilkCollectionsPdf;
 exports.createMilkCollection = createMilkCollection;
 exports.updateMilkCollection = updateMilkCollection;
 exports.deleteMilkCollection = deleteMilkCollection;
@@ -1167,7 +1168,12 @@ async function listMilkCollections(req, res, next) {
                 .lean();
             filter.supplierId = { $in: matchingSuppliers.map((s) => s._id) };
         }
-        const [rows, total] = await Promise.all([
+        const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+        const todayKey = `${istNow.getUTCFullYear()}-${String(istNow.getUTCMonth() + 1).padStart(2, '0')}-${String(istNow.getUTCDate()).padStart(2, '0')}`;
+        const todayStart = new Date(`${todayKey}T00:00:00.000+05:30`);
+        const todayEnd = new Date(`${todayKey}T23:59:59.999+05:30`);
+        const todayFilter = { ...filter, collectionDate: { $gte: todayStart, $lte: todayEnd } };
+        const [rows, total, todayDocs] = await Promise.all([
             models_1.MilkCollection.find(filter)
                 .populate('supplierId', 'name phone farmerCode address')
                 .populate('plantId', 'name code')
@@ -1177,13 +1183,117 @@ async function listMilkCollections(req, res, next) {
                 .limit(limit)
                 .lean(),
             models_1.MilkCollection.countDocuments(filter),
+            models_1.MilkCollection.find(todayFilter)
+                .select('quantityLitres fatPercent snfPercent totalAmount paidAmount qualityStatus')
+                .lean(),
         ]);
+        const todayAccepted = todayDocs.filter((d) => d.qualityStatus === 'ACCEPTED');
+        const todayLitres = Number(todayAccepted.reduce((s, d) => s + Number(d.quantityLitres || 0), 0).toFixed(2));
+        const todayAvgFat = todayLitres > 0
+            ? Number((todayAccepted.reduce((s, d) => s + Number(d.fatPercent || 0) * Number(d.quantityLitres || 0), 0) / todayLitres).toFixed(2))
+            : 0;
+        const todayAvgSnf = todayLitres > 0
+            ? Number((todayAccepted.reduce((s, d) => s + Number(d.snfPercent ?? 0) * Number(d.quantityLitres || 0), 0) / todayLitres).toFixed(2))
+            : 0;
+        const todayAmount = Number(todayAccepted.reduce((s, d) => s + Number(d.totalAmount || 0), 0).toFixed(2));
+        const todayPaid = Number(todayAccepted.reduce((s, d) => s + Number(d.paidAmount || 0), 0).toFixed(2));
         return (0, apiResponse_1.sendSuccess)(res, rows, 'Milk collections fetched', 200, {
             page,
             limit,
             total,
             totalPages: Math.ceil(total / limit),
+            todaySummary: {
+                date: todayKey,
+                totalEntries: todayDocs.length,
+                acceptedEntries: todayAccepted.length,
+                totalLitres: todayLitres,
+                avgFat: todayAvgFat,
+                avgSnf: todayAvgSnf,
+                totalAmount: todayAmount,
+                totalPaid: todayPaid,
+            },
         });
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function downloadMilkCollectionsPdf(req, res, next) {
+    try {
+        const filter = { organizationId: req.scope.organizationId };
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            filter.shopId = req.scope.shopId;
+        }
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            filter.plantId = req.scope.plantId;
+            filter.shopId = null;
+        }
+        else {
+            if (req.query.locationType)
+                filter.locationType = req.query.locationType;
+            if (req.query.plantId)
+                filter.plantId = req.query.plantId;
+            if (req.query.shopId)
+                filter.shopId = req.query.shopId;
+        }
+        if (req.query.supplierId)
+            filter.supplierId = req.query.supplierId;
+        if (req.query.search) {
+            const rx = new RegExp(String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            const matchingSuppliers = await models_1.Supplier.find({
+                organizationId: req.scope.organizationId,
+                $or: [{ farmerCode: rx }, { name: rx }, { phone: rx }, { address: rx }],
+            })
+                .select('_id')
+                .lean();
+            filter.supplierId = { $in: matchingSuppliers.map((s) => s._id) };
+        }
+        const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+        const todayKey = `${istNow.getUTCFullYear()}-${String(istNow.getUTCMonth() + 1).padStart(2, '0')}-${String(istNow.getUTCDate()).padStart(2, '0')}`;
+        let startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : todayKey;
+        let endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : startDate;
+        if (startDate && endDate && startDate > endDate) {
+            const tmp = startDate;
+            startDate = endDate;
+            endDate = tmp;
+        }
+        const dateFilter = {};
+        if (startDate) {
+            const s = new Date(`${startDate}T00:00:00.000+05:30`);
+            if (!Number.isNaN(s.getTime()))
+                dateFilter.$gte = s;
+        }
+        if (endDate) {
+            const e = new Date(`${endDate}T23:59:59.999+05:30`);
+            if (!Number.isNaN(e.getTime()))
+                dateFilter.$lte = e;
+        }
+        if (Object.keys(dateFilter).length > 0) {
+            filter.collectionDate = dateFilter;
+        }
+        const [collections, orgDoc, locDoc] = await Promise.all([
+            models_1.MilkCollection.find(filter)
+                .populate('supplierId', 'name phone farmerCode')
+                .sort({ collectionDate: 1 })
+                .lean(),
+            models_1.Organization.findById(req.scope.organizationId).select('name').lean().catch(() => null),
+            filter.shopId
+                ? models_1.Shop.findById(filter.shopId).select('name').lean().catch(() => null)
+                : filter.plantId
+                    ? models_1.Plant.findById(filter.plantId).select('name').lean().catch(() => null)
+                    : Promise.resolve(null),
+        ]);
+        const periodLabel = startDate === endDate ? startDate : `${startDate} to ${endDate}`;
+        const pdf = await (0, pdfGenerator_1.buildMilkCollectionReportPdfBuffer)({
+            orgName: orgDoc?.name ? String(orgDoc.name).toUpperCase() : 'SUDDHANTA DAIRY',
+            locationName: locDoc?.name || '',
+            periodLabel,
+            collections,
+        });
+        const safePeriod = periodLabel.replace(/[^a-zA-Z0-9._-]/g, '-');
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="milk-collection-${safePeriod}.pdf"`);
+        return res.send(pdf);
     }
     catch (err) {
         next(err);
