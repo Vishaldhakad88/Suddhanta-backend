@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.generateUpiQrDataUrl = generateUpiQrDataUrl;
 exports.buildInvoicePdfBuffer = buildInvoicePdfBuffer;
 exports.buildLedgerStatementPdfBuffer = buildLedgerStatementPdfBuffer;
+exports.buildFarmerLedgerPdfBuffer = buildFarmerLedgerPdfBuffer;
 const pdfkit_1 = __importDefault(require("pdfkit"));
 const qrcode_1 = __importDefault(require("qrcode"));
 async function generateUpiQrDataUrl(params) {
@@ -221,6 +222,181 @@ function buildLedgerStatementPdfBuffer(params) {
             doc.text(`Rs.${Math.abs(bal).toFixed(2)}${bal < 0 ? ' Adv' : bal > 0 ? ' Due' : ''}`, 492, y, { width: 58, align: 'right' });
             doc.y = y + rowH;
         }
+        doc.end();
+    });
+}
+function padLeft(str, len) {
+    const s = String(str);
+    return s.length >= len ? s : ' '.repeat(len - s.length) + s;
+}
+function padRight(str, len) {
+    const s = String(str);
+    return s.length >= len ? s : s + ' '.repeat(len - s.length);
+}
+function toIstDateKey(d) {
+    const dt = new Date(d);
+    if (Number.isNaN(dt.getTime()))
+        return null;
+    const ist = new Date(dt.getTime() + 5.5 * 60 * 60 * 1000);
+    const y = ist.getUTCFullYear();
+    const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(ist.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+}
+function formatShortIstDate(dateKey) {
+    const [y, m, d] = String(dateKey).split('-');
+    return `${d}/${m}/${String(y).slice(-2)}`;
+}
+function formatDdMm(dateKey) {
+    const [, m, d] = String(dateKey).split('-');
+    return `${d}/${m}`;
+}
+function buildFarmerLedgerPdfBuffer(params) {
+    return new Promise((resolve, reject) => {
+        const accepted = (Array.isArray(params.collections) ? params.collections : [])
+            .filter((c) => !c.qualityStatus || c.qualityStatus === 'ACCEPTED')
+            .sort((a, b) => {
+                const ta = new Date(a.collectionDate).getTime();
+                const tb = new Date(b.collectionDate).getTime();
+                if (ta !== tb)
+                    return ta - tb;
+                const sa = String(a.shift || '').toUpperCase().startsWith('E') ? 1 : 0;
+                const sb = String(b.shift || '').toUpperCase().startsWith('E') ? 1 : 0;
+                return sa - sb;
+            });
+
+        const entryMap = new Map();
+        const collectionKeys = [];
+        for (const c of accepted) {
+            const dk = toIstDateKey(c.collectionDate);
+            if (!dk)
+                continue;
+            const sh = String(c.shift || 'MORNING').toUpperCase().startsWith('E') ? 'E' : 'M';
+            const key = `${dk}_${sh}`;
+            const list = entryMap.get(key) || [];
+            list.push(c);
+            entryMap.set(key, list);
+            collectionKeys.push(dk);
+        }
+
+        const uniqueSortedDays = [...new Set(collectionKeys)].sort();
+        let startKey = params.startDate ? String(params.startDate).slice(0, 10) : (uniqueSortedDays[0] || toIstDateKey(new Date()));
+        let endKey = params.endDate ? String(params.endDate).slice(0, 10) : (uniqueSortedDays[uniqueSortedDays.length - 1] || startKey);
+        if (startKey > endKey) {
+            const tmp = startKey;
+            startKey = endKey;
+            endKey = tmp;
+        }
+
+        const lines = [];
+        const startMs = new Date(`${startKey}T00:00:00Z`).getTime();
+        const endMs = new Date(`${endKey}T00:00:00Z`).getTime();
+        const spanDays = Number.isFinite(startMs) && Number.isFinite(endMs)
+            ? Math.floor((endMs - startMs) / 86400000) + 1
+            : 0;
+
+        if (spanDays > 0 && spanDays <= 62) {
+            for (let i = 0; i < spanDays; i += 1) {
+                const cur = new Date(startMs + i * 86400000);
+                const dk = `${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}-${String(cur.getUTCDate()).padStart(2, '0')}`;
+                const ddmm = formatDdMm(dk);
+                for (const sh of ['M', 'E']) {
+                    const key = `${dk}_${sh}`;
+                    const items = entryMap.get(key) || [];
+                    if (!items.length) {
+                        lines.push(`${ddmm}${sh}    --    --     --       --`);
+                    }
+                    else {
+                        for (const c of items) {
+                            const fat = Number(c.fatPercent || 0).toFixed(1);
+                            const snf = Number(c.snfPercent ?? 0).toFixed(1);
+                            const ltrRaw = Number(c.quantityLitres || 0).toFixed(1);
+                            const ltr = ltrRaw.length < 5 ? '0'.repeat(5 - ltrRaw.length) + ltrRaw : ltrRaw;
+                            const amt = Number(c.totalAmount || 0).toFixed(2);
+                            lines.push(`${ddmm}${sh} ${padLeft(fat, 5)} ${padLeft(snf, 5)} ${padLeft(ltr, 6)} ${padLeft(amt, 8)}`);
+                        }
+                    }
+                }
+            }
+        }
+        else if (accepted.length > 0) {
+            for (const c of accepted) {
+                const dk = toIstDateKey(c.collectionDate) || startKey;
+                const ddmm = formatDdMm(dk);
+                const sh = String(c.shift || 'MORNING').toUpperCase().startsWith('E') ? 'E' : 'M';
+                const fat = Number(c.fatPercent || 0).toFixed(1);
+                const snf = Number(c.snfPercent ?? 0).toFixed(1);
+                const ltrRaw = Number(c.quantityLitres || 0).toFixed(1);
+                const ltr = ltrRaw.length < 5 ? '0'.repeat(5 - ltrRaw.length) + ltrRaw : ltrRaw;
+                const amt = Number(c.totalAmount || 0).toFixed(2);
+                lines.push(`${ddmm}${sh} ${padLeft(fat, 5)} ${padLeft(snf, 5)} ${padLeft(ltr, 6)} ${padLeft(amt, 8)}`);
+            }
+        }
+        else {
+            lines.push('NO MILK ENTRIES IN THIS PERIOD');
+        }
+
+        const totalLitres = accepted.reduce((s, c) => s + Number(c.quantityLitres || 0), 0);
+        const totalAmount = accepted.reduce((s, c) => s + Number(c.totalAmount || 0), 0);
+        const avgFat = totalLitres > 0
+            ? accepted.reduce((s, c) => s + Number(c.fatPercent || 0) * Number(c.quantityLitres || 0), 0) / totalLitres
+            : 0;
+        const avgSnf = totalLitres > 0
+            ? accepted.reduce((s, c) => s + Number(c.snfPercent ?? 0) * Number(c.quantityLitres || 0), 0) / totalLitres
+            : 0;
+        const totalPaid = Number(params.summary?.totalPaid || 0);
+        const pendingBalance = Number(params.summary?.pendingBalance ?? (totalAmount - totalPaid));
+
+        const divider = '-'.repeat(35);
+        const lineHeight = 11.5;
+        const estimatedHeight = Math.max(260, 175 + lines.length * lineHeight + 95);
+        const width = 227; // 80mm thermal slip width
+        const doc = new pdfkit_1.default({ size: [width, estimatedHeight], margin: 14 });
+        const chunks = [];
+        doc.on('data', (c) => chunks.push(c));
+        doc.on('end', () => resolve(Buffer.concat(chunks)));
+        doc.on('error', reject);
+
+        const orgTitle = String(params.orgName || 'SUDDHANTA MILK FOODS').toUpperCase();
+        const farmer = params.farmer || {};
+        const farmerCode = farmer.farmerCode ? String(farmer.farmerCode) : '-';
+        const farmerName = String(farmer.name || 'FARMER').toUpperCase();
+        const dtRangeLine = `DT:${formatShortIstDate(startKey)}(M) To DT:${formatShortIstDate(endKey)}(E)`;
+
+        doc.fillColor('#111827').font('Courier-Bold').fontSize(9.5).text(orgTitle, { align: 'left', lineGap: 1.5 });
+        doc.font('Courier-Bold').fontSize(9).text('PRODUCER LEDGER', { lineGap: 1.5 });
+        doc.font('Courier').fontSize(7.8).text(dtRangeLine, { lineGap: 1.5 });
+        doc.font('Courier-Bold').fontSize(8.2).text(`CODE:${farmerCode}  ${farmerName}`, { lineGap: 2 });
+        if (params.locationName) {
+            doc.font('Courier').fontSize(7.2).text(`CENTER: ${String(params.locationName).toUpperCase()}`, { lineGap: 1.5 });
+        }
+        doc.font('Courier').fontSize(7.6).text(divider, { lineGap: 1.5 });
+        doc.font('Courier-Bold').fontSize(7.6).text('DATE     FAT   SNF   LTR.   AMOUNT', { lineGap: 1.5 });
+        doc.font('Courier').fontSize(7.6).text(divider, { lineGap: 2 });
+
+        doc.font('Courier').fontSize(7.6);
+        for (const row of lines) {
+            doc.text(row, { lineGap: 1.8 });
+        }
+
+        doc.font('Courier').fontSize(7.6).text(divider, { lineGap: 2 });
+        const fmtKv = (label, value) => `${padRight(label, 18)}${padLeft(value, 17)}`;
+        doc.font('Courier-Bold').fontSize(8);
+        doc.text(fmtKv('TOTAL LITRE:', totalLitres.toFixed(2)), { lineGap: 1.8 });
+        doc.text(fmtKv('TOTAL AMOUNT:', totalAmount.toFixed(2)), { lineGap: 1.8 });
+        doc.text(fmtKv('AVG.FAT=', avgFat.toFixed(2)), { lineGap: 1.8 });
+        doc.text(fmtKv('AVG.SNF=', avgSnf.toFixed(2)), { lineGap: 2 });
+        if (params.includeBalance !== false) {
+            doc.font('Courier').fontSize(7.6).text(divider, { lineGap: 1.8 });
+            doc.font('Courier').fontSize(7.8).text(fmtKv('TOTAL PAID:', totalPaid.toFixed(2)), { lineGap: 1.8 });
+            doc.font('Courier-Bold').fontSize(8).text(
+                pendingBalance < 0
+                    ? fmtKv('ADVANCE PAID:', Math.abs(pendingBalance).toFixed(2))
+                    : fmtKv('NET DUE:', pendingBalance.toFixed(2)),
+                { lineGap: 3 }
+            );
+        }
+        doc.font('Courier').fontSize(7.2).text(`* ${orgTitle} *`, { align: 'center' });
         doc.end();
     });
 }

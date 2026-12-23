@@ -12,6 +12,7 @@ exports.createSupplier = createSupplier;
 exports.updateSupplier = updateSupplier;
 exports.deleteSupplier = deleteSupplier;
 exports.getFarmerLedger = getFarmerLedger;
+exports.downloadFarmerLedgerPdf = downloadFarmerLedgerPdf;
 exports.settleFarmerPayment = settleFarmerPayment;
 exports.deleteFarmerPayment = deleteFarmerPayment;
 exports.listMilkCollections = listMilkCollections;
@@ -31,6 +32,7 @@ const auditService_1 = require("../services/auditService");
 const galaService_1 = require("../services/galaService");
 const inventoryService_1 = require("../services/inventoryService");
 const apiResponse_1 = require("../utils/apiResponse");
+const pdfGenerator_1 = require("../utils/pdfGenerator");
 const constants_1 = require("../utils/constants");
 const transaction_1 = require("../utils/transaction");
 exports.supplierSchema = zod_1.z.object({
@@ -799,6 +801,100 @@ async function getFarmerLedger(req, res, next) {
             collections,
             payments,
         });
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function downloadFarmerLedgerPdf(req, res, next) {
+    try {
+        const supplierFilter = { _id: req.params.id, organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
+        if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
+            supplierFilter.shopId = req.scope.shopId;
+        }
+        else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
+            supplierFilter.plantId = req.scope.plantId;
+            supplierFilter.shopId = null;
+        }
+        const supplier = await models_1.Supplier.findOne(supplierFilter).lean();
+        if (!supplier)
+            return next(new apiResponse_1.AppError('Farmer / Supplier not found', 404, 'SUPPLIER_NOT_FOUND'));
+
+        const startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : '';
+        const endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : '';
+        const dateFilter = {};
+        if (startDate) {
+            const s = new Date(`${startDate}T00:00:00.000+05:30`);
+            if (!Number.isNaN(s.getTime()))
+                dateFilter.$gte = s;
+        }
+        if (endDate) {
+            const e = new Date(`${endDate}T23:59:59.999+05:30`);
+            if (!Number.isNaN(e.getTime()))
+                dateFilter.$lte = e;
+        }
+        const hasDateFilter = Object.keys(dateFilter).length > 0;
+
+        const [collections, allCollections, allPayments, purchaseAgg, orgDoc, locDoc] = await Promise.all([
+            models_1.MilkCollection.find({
+                organizationId: req.scope.organizationId,
+                supplierId: supplier._id,
+                ...(hasDateFilter ? { collectionDate: dateFilter } : {}),
+            })
+                .sort({ collectionDate: 1 })
+                .lean(),
+            models_1.MilkCollection.find({
+                organizationId: req.scope.organizationId,
+                supplierId: supplier._id,
+                qualityStatus: 'ACCEPTED',
+            })
+                .select('totalAmount paidAmount')
+                .lean(),
+            models_1.Payment.find({
+                organizationId: req.scope.organizationId,
+                supplierId: supplier._id,
+                referenceType: 'FARMER_SETTLEMENT',
+                status: 'COMPLETED',
+            })
+                .select('amount')
+                .lean(),
+            models_1.Purchase.aggregate([
+                { $match: { supplierId: supplier._id, status: 'RECEIVED' } },
+                { $group: { _id: null, total: { $sum: '$totalAmount' }, paid: { $sum: '$paidAmount' } } },
+            ]),
+            models_1.Organization.findById(req.scope.organizationId).select('name').lean().catch(() => null),
+            supplier.shopId
+                ? models_1.Shop.findById(supplier.shopId).select('name').lean().catch(() => null)
+                : supplier.plantId
+                    ? models_1.Plant.findById(supplier.plantId).select('name').lean().catch(() => null)
+                    : Promise.resolve(null),
+        ]);
+
+        const totalEarnedAll = allCollections.reduce((s, c) => s + Number(c.totalAmount || 0), 0);
+        const spotPaidAll = allCollections.reduce((s, c) => s + Number(c.paidAmount || 0), 0);
+        const settlementPaidAll = allPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+        const totalPaidAll = Number((spotPaidAll + settlementPaidAll).toFixed(2));
+        const openingBalance = Number(supplier.openingBalance || 0);
+        const purchaseDue = Number(((purchaseAgg[0]?.total || 0) - (purchaseAgg[0]?.paid || 0)).toFixed(2));
+        const pendingBalance = Number((openingBalance + totalEarnedAll + purchaseDue - totalPaidAll).toFixed(2));
+
+        const pdf = await (0, pdfGenerator_1.buildFarmerLedgerPdfBuffer)({
+            orgName: orgDoc?.name ? String(orgDoc.name).toUpperCase() : 'SUDDHANTA MILK FOODS',
+            locationName: locDoc?.name || '',
+            farmer: supplier,
+            collections,
+            startDate: hasDateFilter && dateFilter.$gte ? startDate : '',
+            endDate: hasDateFilter && dateFilter.$lte ? endDate : '',
+            summary: {
+                totalPaid: totalPaidAll,
+                pendingBalance,
+            },
+            includeBalance: true,
+        });
+        const safeCode = String(supplier.farmerCode || supplier.phone || supplier._id).replace(/[^a-zA-Z0-9._-]/g, '-');
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="farmer-ledger-${safeCode}.pdf"`);
+        return res.send(pdf);
     }
     catch (err) {
         next(err);

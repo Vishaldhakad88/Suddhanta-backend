@@ -3,7 +3,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.recordTransferPaymentSchema = exports.receiveTransferSchema = exports.dispatchTransferSchema = exports.adjustStockSchema = void 0;
+exports.recordShopTransferPaymentSchema = exports.recordTransferPaymentSchema = exports.receiveTransferSchema = exports.dispatchTransferSchema = exports.adjustStockSchema = void 0;
+exports.recordShopTransferPaymentHandler = recordShopTransferPaymentHandler;
 exports.listInventory = listInventory;
 exports.listStockMovements = listStockMovements;
 exports.getInventoryAlerts = getInventoryAlerts;
@@ -51,6 +52,16 @@ exports.dispatchTransferSchema = zod_1.z.object({
         .min(1),
 });
 exports.recordTransferPaymentSchema = zod_1.z.object({
+    amount: zod_1.z.coerce.number().positive(),
+    paymentMethod: zod_1.z.enum(['CASH', 'ONLINE']).optional().default('CASH'),
+    note: zod_1.z.string().optional().default(''),
+    updateGala: zod_1.z.boolean().optional().default(false),
+    idempotencyKey: zod_1.z.string().optional(),
+});
+exports.recordShopTransferPaymentSchema = zod_1.z.object({
+    toShopId: zod_1.z.string().min(1),
+    fromPlantId: zod_1.z.string().nullable().optional(),
+    priorityTransferId: zod_1.z.string().nullable().optional(),
     amount: zod_1.z.coerce.number().positive(),
     paymentMethod: zod_1.z.enum(['CASH', 'ONLINE']).optional().default('CASH'),
     note: zod_1.z.string().optional().default(''),
@@ -488,6 +499,33 @@ async function recordTransferPaymentHandler(req, res, next) {
             idempotencyKey: req.body.idempotencyKey,
         });
         return (0, apiResponse_1.sendSuccess)(res, result.transfer, result.duplicatePrevented ? 'Payment already recorded' : 'Transfer payment recorded');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function recordShopTransferPaymentHandler(req, res, next) {
+    try {
+        const isPlantRole = req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF;
+        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
+        const toShopId = isShopRole ? String(req.scope.shopId) : String(req.body.toShopId);
+        const fromPlantId = isPlantRole ? String(req.scope.plantId) : (req.body.fromPlantId ? String(req.body.fromPlantId) : null);
+        const result = await (0, transferService_1.recordShopTransferPayment)({
+            organizationId: req.scope.organizationId,
+            fromPlantId,
+            toShopId,
+            priorityTransferId: req.body.priorityTransferId || null,
+            userId: req.user.id,
+            userRole: req.user.role,
+            amount: req.body.amount,
+            paymentMethod: req.body.paymentMethod,
+            note: req.body.note,
+            updateGala: req.body.updateGala,
+            idempotencyKey: req.body.idempotencyKey,
+        });
+        return (0, apiResponse_1.sendSuccess)(res, result, result.duplicatePrevented
+            ? 'Payment already recorded'
+            : `Settled ₹${result.totalApplied.toFixed(2)} across ${result.settledTransfers.length} transfer(s)`);
     }
     catch (err) {
         next(err);

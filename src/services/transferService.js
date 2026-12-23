@@ -5,6 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createAndDispatchStockTransfer = createAndDispatchStockTransfer;
 exports.receiveStockTransfer = receiveStockTransfer;
+exports.recordShopTransferPayment = recordShopTransferPayment;
 exports.recordTransferPayment = recordTransferPayment;
 const mongoose_1 = __importDefault(require("mongoose"));
 const models_1 = require("../models");
@@ -423,5 +424,133 @@ async function recordTransferPayment(params) {
             .session(session || null)
             .lean();
         return { transfer: populated || transfer, duplicatePrevented: false };
+    });
+}
+async function recordShopTransferPayment(params) {
+    return (0, transaction_1.runInTransaction)(async (session) => {
+        const filter = {
+            organizationId: params.organizationId,
+            toShopId: params.toShopId,
+            status: { $nin: [constants_1.TRANSFER_STATUS.CANCELLED, constants_1.TRANSFER_STATUS.REJECTED, constants_1.TRANSFER_STATUS.DRAFT] },
+        };
+        if (params.fromPlantId) {
+            filter.fromPlantId = params.fromPlantId;
+        }
+        if (params.idempotencyKey) {
+            const existingDup = await models_1.StockTransfer.findOne({
+                ...filter,
+                'payments.idempotencyKey': params.idempotencyKey,
+            })
+                .select('_id challanNumber')
+                .session(session || null)
+                .lean();
+            if (existingDup) {
+                return { settledTransfers: [], totalApplied: 0, remainingShopPending: 0, duplicatePrevented: true };
+            }
+        }
+        const rawTransfers = await models_1.StockTransfer.find(filter)
+            .sort({ createdAt: 1, _id: 1 })
+            .session(session || null);
+        const pendingTransfers = rawTransfers.filter((tr) => {
+            const total = Number((tr.totalAmount || 0).toFixed(2));
+            const paid = Number((tr.paidAmount || 0).toFixed(2));
+            return total - paid > 0.009;
+        });
+        if (!pendingTransfers.length) {
+            throw new apiResponse_1.AppError('No pending transfer balance due for this shop', 400, 'NO_PENDING_BALANCE');
+        }
+        if (params.priorityTransferId) {
+            const pIdx = pendingTransfers.findIndex((tr) => String(tr._id) === String(params.priorityTransferId));
+            if (pIdx > 0) {
+                const [priority] = pendingTransfers.splice(pIdx, 1);
+                pendingTransfers.unshift(priority);
+            }
+        }
+        const totalShopPending = Number(pendingTransfers.reduce((sum, tr) => {
+            const total = Number((tr.totalAmount || 0).toFixed(2));
+            const paid = Number((tr.paidAmount || 0).toFixed(2));
+            return sum + Math.max(0, total - paid);
+        }, 0).toFixed(2));
+        const amount = Number(Number(params.amount || 0).toFixed(2));
+        if (!Number.isFinite(amount) || amount <= 0) {
+            throw new apiResponse_1.AppError('Payment amount must be greater than zero', 400, 'INVALID_PAYMENT_AMOUNT');
+        }
+        if (amount > totalShopPending + 0.01) {
+            throw new apiResponse_1.AppError(`Payment amount (₹${amount.toFixed(2)}) exceeds shop total pending balance (₹${totalShopPending.toFixed(2)})`, 400, 'EXCEEDS_PENDING_BALANCE');
+        }
+        let remaining = Number(Math.min(amount, totalShopPending).toFixed(2));
+        const settledTransfers = [];
+        const method = params.paymentMethod === 'ONLINE' ? 'ONLINE' : 'CASH';
+        const batchNote = params.note ? String(params.note).trim() : '';
+        for (const transfer of pendingTransfers) {
+            if (remaining <= 0.009)
+                break;
+            const totalAmount = Number((transfer.totalAmount || 0).toFixed(2));
+            const currentPaid = Number((transfer.paidAmount || 0).toFixed(2));
+            const currentPending = Number(Math.max(0, totalAmount - currentPaid).toFixed(2));
+            if (currentPending <= 0.009)
+                continue;
+            const appliedAmount = Number(Math.min(remaining, currentPending).toFixed(2));
+            const nextPaid = Number((currentPaid + appliedAmount).toFixed(2));
+            const nextPending = Number(Math.max(0, totalAmount - nextPaid).toFixed(2));
+            const nextPaymentStatus = nextPending <= 0.009 ? 'PAID' : 'PARTIAL';
+            const paymentSubId = new mongoose_1.default.Types.ObjectId();
+            if (params.updateGala) {
+                await syncTransferGala({
+                    organizationId: params.organizationId,
+                    fromPlantId: transfer.fromPlantId,
+                    toShopId: transfer.toShopId,
+                    transferId: transfer._id,
+                    challanNumber: transfer.challanNumber,
+                    amount: appliedAmount,
+                    paymentMethod: method,
+                    idempotencyBase: `TRN-PAY:${transfer._id}:${paymentSubId}`,
+                    userId: params.userId,
+                }, session);
+            }
+            transfer.payments.push({
+                _id: paymentSubId,
+                amount: appliedAmount,
+                paymentMethod: method,
+                note: batchNote || 'Shop total transfer settlement (auto-adjusted)',
+                idempotencyKey: params.idempotencyKey || null,
+                paidAt: new Date(),
+                recordedBy: params.userId,
+            });
+            transfer.paidAmount = nextPaid;
+            transfer.pendingAmount = nextPending;
+            transfer.paymentStatus = nextPaymentStatus;
+            await transfer.save(session ? { session } : undefined);
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: params.organizationId,
+                actorUserId: params.userId,
+                actorRole: params.userRole,
+                plantId: String(transfer.fromPlantId),
+                shopId: String(transfer.toShopId),
+                action: 'RECORD_TRANSFER_PAYMENT',
+                entityType: 'StockTransfer',
+                entityId: String(transfer._id),
+                afterData: {
+                    challanNumber: transfer.challanNumber,
+                    paidNow: appliedAmount,
+                    paidAmount: nextPaid,
+                    pendingAmount: nextPending,
+                    paymentStatus: nextPaymentStatus,
+                    autoAdjustedFromShopTotal: true,
+                },
+            }, session);
+            settledTransfers.push({
+                _id: transfer._id,
+                challanNumber: transfer.challanNumber,
+                appliedAmount,
+                paidAmount: nextPaid,
+                pendingAmount: nextPending,
+                paymentStatus: nextPaymentStatus,
+            });
+            remaining = Number((remaining - appliedAmount).toFixed(2));
+        }
+        const totalApplied = Number(settledTransfers.reduce((s, t) => s + t.appliedAmount, 0).toFixed(2));
+        const remainingShopPending = Number(Math.max(0, totalShopPending - totalApplied).toFixed(2));
+        return { settledTransfers, totalApplied, remainingShopPending, duplicatePrevented: false };
     });
 }
