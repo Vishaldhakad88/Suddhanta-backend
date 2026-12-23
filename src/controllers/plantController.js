@@ -1274,7 +1274,7 @@ async function downloadMilkCollectionsPdf(req, res, next) {
         const [collections, orgDoc, locDoc] = await Promise.all([
             models_1.MilkCollection.find(filter)
                 .populate('supplierId', 'name phone farmerCode')
-                .sort({ collectionDate: 1 })
+                .sort({ collectionDate: -1, createdAt: 1 })
                 .lean(),
             models_1.Organization.findById(req.scope.organizationId).select('name').lean().catch(() => null),
             filter.shopId

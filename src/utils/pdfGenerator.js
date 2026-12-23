@@ -485,48 +485,113 @@ function buildMilkCollectionReportPdfBuffer(params) {
             doc.fillColor('#64748B').font('Helvetica').fontSize(9.5).text('No milk collection entries found for the selected date range.', 28, doc.y + 12, { width: 786, align: 'center' });
         }
         else {
-            for (let i = 0; i < rows.length; i += 1) {
-                const m = rows[i];
-                const sup = m.supplierId && typeof m.supplierId === 'object' ? m.supplierId : {};
-                const dt = new Date(m.collectionDate);
-                const ist = Number.isNaN(dt.getTime()) ? null : new Date(dt.getTime() + 5.5 * 60 * 60 * 1000);
-                const dateText = ist
-                    ? `${String(ist.getUTCDate()).padStart(2, '0')}/${String(ist.getUTCMonth() + 1).padStart(2, '0')}/${String(ist.getUTCFullYear()).slice(-2)} ${String(m.shift || '').toUpperCase().startsWith('E') ? 'EVE' : 'MOR'}`
-                    : '-';
-                const farmerName = String(sup.name || '-');
-                const statusText = m.qualityStatus === 'REJECTED'
-                    ? 'REJECTED'
-                    : `${m.qualityStatus || 'ACCEPTED'} / ${m.paymentStatus || 'PENDING'}`;
-                doc.font('Helvetica').fontSize(7.3);
-                const nameH = doc.heightOfString(farmerName, { width: cols[2].w - 4 });
-                const statusH = doc.heightOfString(statusText, { width: cols[11].w - 4 });
-                const rowH = Math.max(17, nameH + 5, statusH + 5);
+            // Group by IST date (YYYY-MM-DD), newest date first (Today -> Yesterday -> older),
+            // and inside each day sort chronologically by arrival time (whoever came first appears first).
+            const byDateMap = new Map();
+            for (const m of rows) {
+                const dk = toIstDateKey(m.collectionDate || m.createdAt) || 'UNKNOWN';
+                const list = byDateMap.get(dk) || [];
+                list.push(m);
+                byDateMap.set(dk, list);
+            }
+            const sortedDateKeys = [...byDateMap.keys()].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+            const formatIstTime = (rawDate) => {
+                const dt = new Date(rawDate);
+                if (Number.isNaN(dt.getTime()))
+                    return '';
+                const ist = new Date(dt.getTime() + 5.5 * 60 * 60 * 1000);
+                let hh = ist.getUTCHours();
+                const mm = String(ist.getUTCMinutes()).padStart(2, '0');
+                const ampm = hh >= 12 ? 'PM' : 'AM';
+                hh = hh % 12 || 12;
+                return `${String(hh).padStart(2, '0')}:${mm} ${ampm}`;
+            };
+            const showDateHeaders = sortedDateKeys.length > 1;
+            let rowIndex = 0;
 
-                if (doc.y + rowH > 545) {
-                    doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
-                    doc.y = 28;
-                    drawHeader();
+            for (const dk of sortedDateKeys) {
+                const dayRows = byDateMap.get(dk).slice().sort((a, b) => {
+                    const ta = new Date(a.collectionDate || a.createdAt || 0).getTime();
+                    const tb = new Date(b.collectionDate || b.createdAt || 0).getTime();
+                    if (ta !== tb)
+                        return ta - tb;
+                    const ca = new Date(a.createdAt || 0).getTime();
+                    const cb = new Date(b.createdAt || 0).getTime();
+                    if (ca !== cb)
+                        return ca - cb;
+                    return String(a._id || '').localeCompare(String(b._id || ''));
+                });
+
+                if (showDateHeaders) {
+                    const dayAcc = dayRows.filter((d) => !d.qualityStatus || d.qualityStatus === 'ACCEPTED');
+                    const dayLtr = dayAcc.reduce((s, d) => s + Number(d.quantityLitres || 0), 0);
+                    const dayAmt = dayAcc.reduce((s, d) => s + Number(d.totalAmount || 0), 0);
+                    const dayFat = dayLtr > 0
+                        ? dayAcc.reduce((s, d) => s + Number(d.fatPercent || 0) * Number(d.quantityLitres || 0), 0) / dayLtr
+                        : 0;
+                    const dkDisplay = dk === 'UNKNOWN' ? 'Unknown Date' : dk.split('-').reverse().join('/');
+                    if (doc.y + 38 > 545) {
+                        doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+                        doc.y = 28;
+                        drawHeader();
+                    }
+                    const dhY = doc.y + 1;
+                    doc.rect(28, dhY, 786, 17).fill('#ECFDF5').strokeColor('#BBF7D0').lineWidth(0.5).stroke();
+                    doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(7.5).text(
+                        `DATE: ${dkDisplay}   |   Entries: ${dayRows.length}   |   Milk: ${dayLtr.toFixed(2)} L   |   Avg Fat: ${dayFat.toFixed(2)}%   |   Total: Rs.${dayAmt.toFixed(2)}`,
+                        34,
+                        dhY + 4.5,
+                        { width: 774 }
+                    );
+                    doc.y = dhY + 20;
                 }
 
-                const y = doc.y;
-                if (i % 2 === 1) {
-                    doc.rect(28, y - 2, 786, rowH).fill('#F8FAFC');
+                for (const m of dayRows) {
+                    const sup = m.supplierId && typeof m.supplierId === 'object' ? m.supplierId : {};
+                    const dt = new Date(m.collectionDate || m.createdAt);
+                    const ist = Number.isNaN(dt.getTime()) ? null : new Date(dt.getTime() + 5.5 * 60 * 60 * 1000);
+                    const shiftShort = String(m.shift || '').toUpperCase().startsWith('E') ? 'EVE' : 'MOR';
+                    const timeStr = formatIstTime(m.createdAt || m.collectionDate);
+                    const dateText = ist
+                        ? `${String(ist.getUTCDate()).padStart(2, '0')}/${String(ist.getUTCMonth() + 1).padStart(2, '0')}/${String(ist.getUTCFullYear()).slice(-2)} ${shiftShort}${timeStr ? `\n${timeStr}` : ''}`
+                        : '-';
+                    const farmerName = String(sup.name || '-');
+                    const statusText = m.qualityStatus === 'REJECTED'
+                        ? 'REJECTED'
+                        : `${m.qualityStatus || 'ACCEPTED'} / ${m.paymentStatus || 'PENDING'}`;
+                    doc.font('Helvetica').fontSize(7.2);
+                    const dateH = doc.heightOfString(dateText, { width: cols[0].w - 4 });
+                    const nameH = doc.heightOfString(farmerName, { width: cols[2].w - 4 });
+                    const statusH = doc.heightOfString(statusText, { width: cols[11].w - 4 });
+                    const rowH = Math.max(19, dateH + 4, nameH + 5, statusH + 5);
+
+                    if (doc.y + rowH > 545) {
+                        doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+                        doc.y = 28;
+                        drawHeader();
+                    }
+
+                    const y = doc.y;
+                    if (rowIndex % 2 === 1) {
+                        doc.rect(28, y - 2, 786, rowH).fill('#F8FAFC');
+                    }
+                    const isRej = m.qualityStatus === 'REJECTED';
+                    doc.fillColor(isRej ? '#991B1B' : '#1F2937').font('Helvetica').fontSize(7.1);
+                    doc.text(dateText, cols[0].x + 2, y, { width: cols[0].w - 4, align: 'left' });
+                    doc.font('Helvetica-Bold').fontSize(7.3).text(String(sup.farmerCode || '-'), cols[1].x + 2, y, { width: cols[1].w - 4, align: 'left' });
+                    doc.font('Helvetica').text(farmerName, cols[2].x + 2, y, { width: cols[2].w - 4, align: 'left' });
+                    doc.text(String(m.milkType || '-'), cols[3].x + 2, y, { width: cols[3].w - 4, align: 'left' });
+                    doc.font('Helvetica-Bold').text(Number(m.quantityLitres || 0).toFixed(2), cols[4].x + 2, y, { width: cols[4].w - 4, align: 'right' });
+                    doc.font('Helvetica').text(Number(m.fatPercent || 0).toFixed(1), cols[5].x + 2, y, { width: cols[5].w - 4, align: 'right' });
+                    doc.text(Number(m.snfPercent ?? 0).toFixed(1), cols[6].x + 2, y, { width: cols[6].w - 4, align: 'right' });
+                    doc.text(m.ratePerFat ? Number(m.ratePerFat).toFixed(2) : '-', cols[7].x + 2, y, { width: cols[7].w - 4, align: 'right' });
+                    doc.text(Number(m.ratePerLitre || 0).toFixed(2), cols[8].x + 2, y, { width: cols[8].w - 4, align: 'right' });
+                    doc.font('Helvetica-Bold').fillColor(isRej ? '#991B1B' : '#166534').text(Number(m.totalAmount || 0).toFixed(2), cols[9].x + 2, y, { width: cols[9].w - 4, align: 'right' });
+                    doc.font('Helvetica').fillColor('#1F2937').text(Number(m.paidAmount || 0).toFixed(2), cols[10].x + 2, y, { width: cols[10].w - 4, align: 'right' });
+                    doc.fontSize(6.6).text(statusText, cols[11].x + 2, y, { width: cols[11].w - 4, align: 'left' });
+                    doc.y = y + rowH;
+                    rowIndex += 1;
                 }
-                const isRej = m.qualityStatus === 'REJECTED';
-                doc.fillColor(isRej ? '#991B1B' : '#1F2937').font('Helvetica').fontSize(7.3);
-                doc.text(dateText, cols[0].x + 2, y, { width: cols[0].w - 4, align: 'left' });
-                doc.font('Helvetica-Bold').text(String(sup.farmerCode || '-'), cols[1].x + 2, y, { width: cols[1].w - 4, align: 'left' });
-                doc.font('Helvetica').text(farmerName, cols[2].x + 2, y, { width: cols[2].w - 4, align: 'left' });
-                doc.text(String(m.milkType || '-'), cols[3].x + 2, y, { width: cols[3].w - 4, align: 'left' });
-                doc.font('Helvetica-Bold').text(Number(m.quantityLitres || 0).toFixed(2), cols[4].x + 2, y, { width: cols[4].w - 4, align: 'right' });
-                doc.font('Helvetica').text(Number(m.fatPercent || 0).toFixed(1), cols[5].x + 2, y, { width: cols[5].w - 4, align: 'right' });
-                doc.text(Number(m.snfPercent ?? 0).toFixed(1), cols[6].x + 2, y, { width: cols[6].w - 4, align: 'right' });
-                doc.text(m.ratePerFat ? Number(m.ratePerFat).toFixed(2) : '-', cols[7].x + 2, y, { width: cols[7].w - 4, align: 'right' });
-                doc.text(Number(m.ratePerLitre || 0).toFixed(2), cols[8].x + 2, y, { width: cols[8].w - 4, align: 'right' });
-                doc.font('Helvetica-Bold').fillColor(isRej ? '#991B1B' : '#166534').text(Number(m.totalAmount || 0).toFixed(2), cols[9].x + 2, y, { width: cols[9].w - 4, align: 'right' });
-                doc.font('Helvetica').fillColor('#1F2937').text(Number(m.paidAmount || 0).toFixed(2), cols[10].x + 2, y, { width: cols[10].w - 4, align: 'right' });
-                doc.fontSize(6.6).text(statusText, cols[11].x + 2, y, { width: cols[11].w - 4, align: 'left' });
-                doc.y = y + rowH;
             }
 
             if (doc.y + 24 > 560) {

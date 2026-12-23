@@ -52,8 +52,8 @@ async function createCounterSale(input) {
         }
         const settings = await models_1.BusinessSettings.findOne({ organizationId: input.organizationId }).session(session || null);
         const taxEnabled = settings?.taxEnabled ?? true;
-        let customerName = input.customerName || 'Walk-in Customer';
-        let customerPhone = input.customerPhone || '';
+        let customerName = String(input.customerName || '').trim() || 'Walk-in Customer';
+        let customerPhone = String(input.customerPhone || '').trim();
         let customerDoc = null;
         if (input.customerId) {
             customerDoc = await models_1.Customer.findOne({
@@ -77,6 +77,67 @@ async function createCounterSale(input) {
             }
             customerName = customerDoc.name;
             customerPhone = customerDoc.phone;
+        }
+        else if (customerPhone) {
+            const cleanDigits = (0, apiResponse_1.normalizePhone)(customerPhone);
+            if (cleanDigits.length >= 10) {
+                const phoneRx = (0, apiResponse_1.buildPhoneMatchRegex)(customerPhone);
+                customerDoc = await models_1.Customer.findOne({
+                    organizationId: input.organizationId,
+                    phone: phoneRx,
+                    isActive: { $ne: false },
+                }).session(session || null);
+                if (customerDoc) {
+                    const hasLocAccount = isPlant
+                        ? (customerDoc.plantAccounts || []).some((a) => String(a.plantId) === String(locPlantId))
+                        : (customerDoc.shopAccounts || []).some((a) => String(a.shopId) === String(locShopId));
+                    if (!hasLocAccount) {
+                        if (isPlant) {
+                            customerDoc.plantAccounts.push({
+                                plantId: locPlantId,
+                                openingBalance: 0,
+                                currentOutstanding: 0,
+                                creditLimit: 5000,
+                            });
+                        }
+                        else {
+                            customerDoc.shopAccounts.push({
+                                shopId: locShopId,
+                                openingBalance: 0,
+                                currentOutstanding: 0,
+                                creditLimit: 5000,
+                            });
+                        }
+                        await customerDoc.save(session ? { session } : undefined);
+                    }
+                    customerName = customerDoc.name;
+                    customerPhone = customerDoc.phone;
+                }
+                else {
+                    const normalizedPhone = cleanDigits.slice(-10);
+                    const finalName = String(input.customerName || '').trim() || `Customer ${normalizedPhone.slice(-4)}`;
+                    const [created] = await models_1.Customer.create([
+                        {
+                            organizationId: input.organizationId,
+                            createdByShopId: isPlant ? null : locShopId,
+                            createdByPlantId: isPlant ? locPlantId : null,
+                            name: finalName,
+                            phone: normalizedPhone,
+                            shopAccounts: isPlant
+                                ? []
+                                : [{ shopId: locShopId, openingBalance: 0, currentOutstanding: 0, creditLimit: 5000 }],
+                            plantAccounts: isPlant
+                                ? [{ plantId: locPlantId, openingBalance: 0, currentOutstanding: 0, creditLimit: 5000 }]
+                                : [],
+                            isActive: true,
+                            createdBy: input.userId || null,
+                        },
+                    ], session ? { session } : undefined);
+                    customerDoc = created;
+                    customerName = created.name;
+                    customerPhone = created.phone;
+                }
+            }
         }
         let subtotal = 0;
         let totalItemDiscount = 0;
