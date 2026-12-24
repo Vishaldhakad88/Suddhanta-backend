@@ -714,6 +714,21 @@ async function downloadAllCustomersLedgerPdf(req, res, next) {
         else if (shopId) {
             ledgerFilter.shopId = new mongoose_1.default.Types.ObjectId(String(shopId));
         }
+        const hasLedgerDate = Object.keys(ledgerDateFilter).length > 0;
+        const saleMatch = {
+            organizationId: req.scope.organizationId,
+            status: 'COMPLETED',
+            ...(hasLedgerDate ? { createdAt: ledgerDateFilter } : {}),
+            ...(plantId ? { plantId: new mongoose_1.default.Types.ObjectId(String(plantId)) } : {}),
+            ...(!plantId && shopId ? { shopId: new mongoose_1.default.Types.ObjectId(String(shopId)) } : {}),
+        };
+        const orderMatch = {
+            organizationId: req.scope.organizationId,
+            orderStatus: { $nin: [constants_1.ORDER_STATUS.CANCELLED, constants_1.ORDER_STATUS.REJECTED] },
+            ...(hasLedgerDate ? { createdAt: ledgerDateFilter } : {}),
+            ...(plantId ? { assignedPlantId: new mongoose_1.default.Types.ObjectId(String(plantId)) } : {}),
+            ...(!plantId && shopId ? { assignedShopId: new mongoose_1.default.Types.ObjectId(String(shopId)) } : {}),
+        };
         const [customers, ledgerAgg, orgDoc, locDoc] = await Promise.all([
             models_1.Customer.find(filter).sort({ name: 1 }).lean(),
             models_1.CustomerLedger.aggregate([
@@ -745,9 +760,71 @@ async function downloadAllCustomersLedgerPdf(req, res, next) {
                     ? models_1.Shop.findById(shopId).select('name').lean().catch(() => null)
                     : Promise.resolve(null),
         ]);
+        const customerIds = customers.map((c) => c._id);
+        const [sales, orders] = customerIds.length
+            ? await Promise.all([
+                models_1.Sale.find({ ...saleMatch, customerId: { $in: customerIds } })
+                    .select('_id customerId totalAmount')
+                    .lean(),
+                models_1.Order.find({ ...orderMatch, customerId: { $in: customerIds } })
+                    .select('_id customerId totalAmount')
+                    .lean(),
+            ])
+            : [[], []];
+        const saleIds = sales.map((s) => s._id);
+        const orderIds = orders.map((o) => o._id);
+        const [saleItems, orderItems] = await Promise.all([
+            saleIds.length
+                ? models_1.SaleItem.find({ saleId: { $in: saleIds } })
+                    .select('saleId productId productName unit quantity totalAmount')
+                    .lean()
+                : Promise.resolve([]),
+            orderIds.length
+                ? models_1.OrderItem.find({ orderId: { $in: orderIds } })
+                    .select('orderId productId productName unit quantity totalAmount')
+                    .lean()
+                : Promise.resolve([]),
+        ]);
+        const saleToCust = new Map(sales.map((s) => [String(s._id), String(s.customerId)]));
+        const orderToCust = new Map(orders.map((o) => [String(o._id), String(o.customerId)]));
+        const custPurchaseTotalMap = new Map();
+        const custProductsMap = new Map();
+        const addBillTotal = (cid, amt) => {
+            if (!cid)
+                return;
+            custPurchaseTotalMap.set(cid, Number(((custPurchaseTotalMap.get(cid) || 0) + Number(amt || 0)).toFixed(2)));
+        };
+        for (const s of sales)
+            addBillTotal(String(s.customerId), s.totalAmount);
+        for (const o of orders)
+            addBillTotal(String(o.customerId), o.totalAmount);
+        const addProductForCust = (cid, it) => {
+            if (!cid)
+                return;
+            let pMap = custProductsMap.get(cid);
+            if (!pMap) {
+                pMap = new Map();
+                custProductsMap.set(cid, pMap);
+            }
+            const pid = String(it.productId || it.productName);
+            const cur = pMap.get(pid) || {
+                productName: it.productName || 'Product',
+                unit: it.unit || '',
+                totalQuantity: 0,
+                totalAmount: 0,
+            };
+            cur.totalQuantity = Number((cur.totalQuantity + Number(it.quantity || 0)).toFixed(2));
+            cur.totalAmount = Number((cur.totalAmount + Number(it.totalAmount || 0)).toFixed(2));
+            pMap.set(pid, cur);
+        };
+        for (const it of saleItems)
+            addProductForCust(saleToCust.get(String(it.saleId)), it);
+        for (const it of orderItems)
+            addProductForCust(orderToCust.get(String(it.orderId)), it);
         const statsMap = new Map(ledgerAgg.map((r) => [String(r._id), r]));
         const rows = customers
             .map((c) => {
+                const cid = String(c._id);
                 const plantAcc = plantId
                     ? (c.plantAccounts || []).find((a) => String(a.plantId) === String(plantId))
                     : null;
@@ -761,17 +838,30 @@ async function downloadAllCustomersLedgerPdf(req, res, next) {
                 const creditLimit = activeAcc
                     ? Number(activeAcc.creditLimit || 0)
                     : Number(c.shopAccounts?.[0]?.creditLimit || c.plantAccounts?.[0]?.creditLimit || 5000);
-                const st = statsMap.get(String(c._id));
+                const st = statsMap.get(cid);
+                const ledgerPurchase = Number((st?.totalPurchase || 0).toFixed(2));
+                const billsPurchase = Number((custPurchaseTotalMap.get(cid) || 0).toFixed(2));
+                const totalPurchase = billsPurchase > 0 ? Math.max(billsPurchase, ledgerPurchase) : ledgerPurchase;
+                const pMap = custProductsMap.get(cid);
+                const productsText = pMap
+                    ? [...pMap.values()]
+                        .sort((a, b) => b.totalAmount - a.totalAmount)
+                        .map((p) => `${p.productName} (${p.totalQuantity} ${p.unit})`.trim())
+                        .join(', ')
+                    : '';
                 return {
                     name: c.name,
                     phone: c.phone,
                     creditLimit,
-                    totalPurchase: Number((st?.totalPurchase || 0).toFixed(2)),
+                    productsText,
+                    totalPurchase: Number(totalPurchase.toFixed(2)),
                     totalPaid: Number((st?.totalPaid || 0).toFixed(2)),
                     outstanding: Number(outstanding.toFixed(2)),
                 };
             })
             .sort((a, b) => {
+                if (b.totalPurchase !== a.totalPurchase)
+                    return b.totalPurchase - a.totalPurchase;
                 if (b.outstanding !== a.outstanding)
                     return b.outstanding - a.outstanding;
                 return String(a.name || '').localeCompare(String(b.name || ''));

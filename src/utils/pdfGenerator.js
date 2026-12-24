@@ -748,7 +748,7 @@ function buildAllCustomersLedgerPdfBuffer(params) {
         const orgTitle = String(params.orgName || 'SUDDHANTA DAIRY').toUpperCase();
         doc.fillColor('#166534').font('Helvetica-Bold').fontSize(15).text(`${orgTitle} — ALL CUSTOMERS LEDGER SUMMARY`, 28, 28);
         doc.fillColor('#475569').font('Helvetica').fontSize(8.5).text(
-            `${params.locationName ? `Center: ${params.locationName}  |  ` : ''}${params.periodLabel ? `Period: ${params.periodLabel}  |  ` : ''}Total Customers: ${totalCustomers}  |  Generated: ${new Date().toLocaleString('en-IN')}`,
+            `${params.locationName ? `Center: ${params.locationName}  |  ` : ''}${params.periodLabel ? `Period: ${params.periodLabel}  |  ` : ''}Sorted by Highest Purchase  |  Total Customers: ${totalCustomers}  |  Generated: ${new Date().toLocaleString('en-IN')}`,
             28,
             47
         );
@@ -773,20 +773,20 @@ function buildAllCustomersLedgerPdfBuffer(params) {
         doc.y = boxY + 44;
 
         const cols = [
-            { label: '#', x: 28, w: 34, align: 'left' },
-            { label: 'Customer Name', x: 64, w: 178, align: 'left' },
-            { label: 'Mobile', x: 244, w: 90, align: 'left' },
-            { label: 'Credit Limit', x: 336, w: 80, align: 'right' },
-            { label: 'Total Purchases', x: 418, w: 94, align: 'right' },
-            { label: 'Total Paid / Adv', x: 514, w: 94, align: 'right' },
-            { label: 'Balance (Due / Adv)', x: 610, w: 120, align: 'right' },
-            { label: 'Status', x: 732, w: 82, align: 'center' },
+            { label: '#', x: 28, w: 28, align: 'left' },
+            { label: 'Customer Name', x: 58, w: 128, align: 'left' },
+            { label: 'Mobile', x: 188, w: 74, align: 'left' },
+            { label: 'Products Purchased', x: 264, w: 250, align: 'left' },
+            { label: 'Total Purchase', x: 516, w: 78, align: 'right' },
+            { label: 'Total Paid', x: 596, w: 72, align: 'right' },
+            { label: 'Balance (Due/Adv)', x: 670, w: 92, align: 'right' },
+            { label: 'Status', x: 764, w: 50, align: 'center' },
         ];
 
         const drawHeader = () => {
             const top = doc.y;
             doc.rect(28, top, 786, 20).fill('#14532D');
-            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.8);
+            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.5);
             for (const c of cols) {
                 doc.text(c.label, c.x + 2, top + 6, { width: c.w - 4, align: c.align });
             }
@@ -802,8 +802,11 @@ function buildAllCustomersLedgerPdfBuffer(params) {
             for (let i = 0; i < rows.length; i += 1) {
                 const r = rows[i];
                 const nameText = String(r.name || '-');
-                doc.font('Helvetica').fontSize(8);
-                const rowH = Math.max(18, doc.heightOfString(nameText, { width: cols[1].w - 4 }) + 6);
+                const productsText = String(r.productsText || '-');
+                doc.font('Helvetica').fontSize(7.4);
+                const nameH = doc.heightOfString(nameText, { width: cols[1].w - 4 });
+                const prodH = doc.heightOfString(productsText, { width: cols[3].w - 4 });
+                const rowH = Math.max(18, nameH + 5, prodH + 5);
                 if (doc.y + rowH > 545) {
                     doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
                     doc.y = 28;
@@ -819,16 +822,16 @@ function buildAllCustomersLedgerPdfBuffer(params) {
                     : bal > 0.009
                         ? `Rs.${bal.toFixed(2)} Due`
                         : 'Rs.0.00';
-                const statusText = bal < -0.009 ? 'ADVANCE' : bal > 0.009 ? 'DUE' : 'CLEAR';
+                const statusText = bal < -0.009 ? 'ADV' : bal > 0.009 ? 'DUE' : 'CLEAR';
 
-                doc.fillColor('#64748B').font('Helvetica').fontSize(7.5).text(String(i + 1), cols[0].x + 2, y, { width: cols[0].w - 4, align: 'left' });
-                doc.fillColor('#1F2937').font('Helvetica-Bold').fontSize(8).text(nameText, cols[1].x + 2, y, { width: cols[1].w - 4, align: 'left' });
-                doc.font('Helvetica').fontSize(7.8).text(String(r.phone || '-'), cols[2].x + 2, y, { width: cols[2].w - 4, align: 'left' });
-                doc.text(`Rs.${Number(r.creditLimit || 0).toFixed(2)}`, cols[3].x + 2, y, { width: cols[3].w - 4, align: 'right' });
-                doc.text(`Rs.${Number(r.totalPurchase || 0).toFixed(2)}`, cols[4].x + 2, y, { width: cols[4].w - 4, align: 'right' });
-                doc.fillColor('#166534').text(`Rs.${Number(r.totalPaid || 0).toFixed(2)}`, cols[5].x + 2, y, { width: cols[5].w - 4, align: 'right' });
+                doc.fillColor('#64748B').font('Helvetica').fontSize(7.4).text(String(i + 1), cols[0].x + 2, y, { width: cols[0].w - 4, align: 'left' });
+                doc.fillColor('#1F2937').font('Helvetica-Bold').fontSize(7.8).text(nameText, cols[1].x + 2, y, { width: cols[1].w - 4, align: 'left' });
+                doc.font('Helvetica').fontSize(7.4).text(String(r.phone || '-'), cols[2].x + 2, y, { width: cols[2].w - 4, align: 'left' });
+                doc.fillColor('#334155').fontSize(7.2).text(productsText, cols[3].x + 2, y, { width: cols[3].w - 4, align: 'left' });
+                doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(7.8).text(`Rs.${Number(r.totalPurchase || 0).toFixed(2)}`, cols[4].x + 2, y, { width: cols[4].w - 4, align: 'right' });
+                doc.fillColor('#166534').font('Helvetica').fontSize(7.5).text(`Rs.${Number(r.totalPaid || 0).toFixed(2)}`, cols[5].x + 2, y, { width: cols[5].w - 4, align: 'right' });
                 doc.font('Helvetica-Bold').fillColor(bal > 0.009 ? '#B91C1C' : bal < -0.009 ? '#B45309' : '#166534').text(balText, cols[6].x + 2, y, { width: cols[6].w - 4, align: 'right' });
-                doc.fontSize(7.2).text(statusText, cols[7].x + 2, y, { width: cols[7].w - 4, align: 'center' });
+                doc.fontSize(7).text(statusText, cols[7].x + 2, y, { width: cols[7].w - 4, align: 'center' });
                 doc.y = y + rowH;
             }
 
@@ -838,8 +841,8 @@ function buildAllCustomersLedgerPdfBuffer(params) {
             }
             const totY = doc.y + 2;
             doc.rect(28, totY, 786, 21).fill('#DCFCE7');
-            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8);
-            doc.text(`GRAND TOTAL (${totalCustomers} Customers)`, cols[0].x + 2, totY + 6, { width: 320 });
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(7.8);
+            doc.text(`GRAND TOTAL (${totalCustomers} Customers)`, cols[0].x + 2, totY + 6, { width: 420 });
             doc.text(`Rs.${totalPurchaseAll.toFixed(2)}`, cols[4].x + 2, totY + 6, { width: cols[4].w - 4, align: 'right' });
             doc.text(`Rs.${totalPaidAll.toFixed(2)}`, cols[5].x + 2, totY + 6, { width: cols[5].w - 4, align: 'right' });
             doc.text(
@@ -850,7 +853,7 @@ function buildAllCustomersLedgerPdfBuffer(params) {
                 totY + 6,
                 { width: cols[6].w - 4, align: 'right' }
             );
-            doc.text(`Due: ${totalDue.toFixed(0)}`, cols[7].x + 2, totY + 6, { width: cols[7].w - 4, align: 'center' });
+            doc.text(`Due:${totalDue.toFixed(0)}`, cols[7].x + 2, totY + 6, { width: cols[7].w - 4, align: 'center' });
         }
 
         doc.end();
