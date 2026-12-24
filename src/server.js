@@ -8,6 +8,7 @@ const app_1 = require("./app");
 const db_1 = require("./config/db");
 const env_1 = require("./config/env");
 const socket_1 = require("./sockets/socket");
+const eventReminderService_1 = require("./services/eventReminderService");
 async function bootstrap() {
     (0, env_1.validateEnv)();
     await (0, db_1.connectDatabase)();
@@ -16,6 +17,7 @@ async function bootstrap() {
     (0, socket_1.initSocketIO)(server);
     server.listen(env_1.env.port, () => {
         console.log(`Suddhanta Dairy Server running on http://localhost:${env_1.env.port}`);
+        (0, eventReminderService_1.startEventOrderReminderScheduler)();
     });
 }
 bootstrap().catch((err) => {

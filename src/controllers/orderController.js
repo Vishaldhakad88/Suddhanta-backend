@@ -31,8 +31,8 @@ exports.placeOrderSchema = zod_1.z.object({
     addressId: zod_1.z.string().optional(),
     deliveryAddress: zod_1.z
         .object({
-        fullName: zod_1.z.string().min(2),
-        phone: zod_1.z.string().min(8),
+        fullName: zod_1.z.string().trim().min(2),
+        phone: apiResponse_1.phoneZodSchema,
         line1: zod_1.z.string().min(3),
         line2: zod_1.z.string().optional(),
         landmark: zod_1.z.string().optional(),

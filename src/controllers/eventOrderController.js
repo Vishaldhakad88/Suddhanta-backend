@@ -10,6 +10,7 @@ exports.deleteEventOrder = deleteEventOrder;
 
 const zod_1 = require("zod");
 const models_1 = require("../models");
+const eventReminderService_1 = require("../services/eventReminderService");
 const apiResponse_1 = require("../utils/apiResponse");
 const constants_1 = require("../utils/constants");
 
@@ -71,10 +72,10 @@ function getIstTodayKey() {
 function buildLocationScopeFilter(req) {
     const filter = { organizationId: req.scope.organizationId, isDeleted: { $ne: true } };
     if (req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF) {
-        filter.$or = [{ shopId: req.scope.shopId }, { locationType: 'ALL' }];
+        filter.shopId = req.scope.shopId;
     }
     else if (req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF) {
-        filter.$or = [{ plantId: req.scope.plantId }, { locationType: 'ALL' }];
+        filter.plantId = req.scope.plantId;
     }
     else {
         if (req.query.plantId)
@@ -237,6 +238,14 @@ async function createEventOrder(req, res, next) {
             notes: req.body.notes || '',
             createdBy: req.user.id,
         });
+
+        // Notify only the location's Admin & Staff (plus Super Admin)
+        (0, eventReminderService_1.notifyEventOrderRecipients)({
+            order: created,
+            title: `New Event Order: ${bookingNumber}`,
+            message: `${created.customerName} (${created.eventType}) on ${created.eventDate} at ${created.eventTime} — Total ₹${totalAmount.toFixed(2)}.`,
+            type: 'EVENT_ORDER',
+        }).catch((err) => console.error('Event order notification failed:', err));
 
         return (0, apiResponse_1.sendSuccess)(res, created, `Event order ${bookingNumber} booked`, 201);
     }

@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendPasswordResetEmail = sendPasswordResetEmail;
+exports.sendTwoFactorOtpEmail = sendTwoFactorOtpEmail;
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const env_1 = require("../config/env");
 
@@ -90,6 +91,51 @@ async function sendPasswordResetEmail({ to, name, otp, resetUrl, expiresMinutes 
         from: env_1.env.smtpFrom || env_1.env.smtpUser,
         to,
         subject: `${otp} is your Suddhanta Dairy Password Reset OTP`,
+        text,
+        html,
+    });
+}
+
+async function sendTwoFactorOtpEmail({ to, name, otp, expiresMinutes = 10 }) {
+    const transporter = getTransporter();
+    if (!transporter) {
+        throw new Error('SMTP email service is not configured');
+    }
+    const safeName = escapeHtml(name || 'Admin');
+    const safeOtp = escapeHtml(otp);
+    const text = [
+        `Hello ${name || 'Admin'},`,
+        '',
+        'A login attempt was made to your Suddhanta Dairy admin account.',
+        '',
+        `Your 6-digit Two-Factor (2FA) Login OTP is: ${otp}`,
+        '',
+        `This OTP expires in ${expiresMinutes} minutes.`,
+        'If this was NOT you, please change your password immediately!',
+        '',
+        '- Suddhanta Dairy Security',
+    ].join('\n');
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; background: #ffffff;">
+        <div style="background: #14532d; color: #ffffff; padding: 20px 24px;">
+          <h2 style="margin: 0; font-size: 20px;">Suddhanta Dairy</h2>
+          <p style="margin: 4px 0 0; font-size: 13px; color: #dcfce7;">Two-Factor Login Verification (2FA)</p>
+        </div>
+        <div style="padding: 24px; color: #1f2937; font-size: 14px; line-height: 1.6;">
+          <p style="margin-top: 0;">Hello <strong>${safeName}</strong>,</p>
+          <p>Use this one-time code to complete your login:</p>
+          <div style="margin: 20px 0; padding: 16px; background: #f0fdf4; border: 1px dashed #16a34a; border-radius: 10px; text-align: center;">
+            <div style="font-size: 12px; text-transform: uppercase; color: #166534; font-weight: bold; letter-spacing: 0.08em;">Your 6-Digit 2FA OTP</div>
+            <div style="margin-top: 6px; font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #14532d; font-family: monospace;">${safeOtp}</div>
+          </div>
+          <p style="font-size: 12px; color: #64748b;">This OTP expires in <strong>${expiresMinutes} minutes</strong>. If you did not try to log in, change your password immediately.</p>
+        </div>
+      </div>
+    `;
+    await transporter.sendMail({
+        from: env_1.env.smtpFrom || env_1.env.smtpUser,
+        to,
+        subject: `${otp} is your Suddhanta Dairy 2FA Login OTP`,
         text,
         html,
     });

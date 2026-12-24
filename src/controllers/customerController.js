@@ -53,8 +53,8 @@ exports.collectPaymentSchema = zod_1.z.object({
 });
 exports.addressSchema = zod_1.z.object({
     label: zod_1.z.string().default('Home'),
-    fullName: zod_1.z.string().min(2),
-    phone: zod_1.z.string().min(8),
+    fullName: zod_1.z.string().trim().min(2),
+    phone: apiResponse_1.phoneZodSchema,
     line1: zod_1.z.string().min(3),
     line2: zod_1.z.string().optional().default(''),
     landmark: zod_1.z.string().optional().default(''),

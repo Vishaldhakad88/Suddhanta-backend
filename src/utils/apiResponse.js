@@ -6,6 +6,16 @@ exports.parsePagination = parsePagination;
 exports.escapeRegex = escapeRegex;
 exports.normalizePhone = normalizePhone;
 exports.buildPhoneMatchRegex = buildPhoneMatchRegex;
+exports.sanitizePhoneDigits = sanitizePhoneDigits;
+const { z: _z } = require('zod');
+function sanitizePhoneDigits(value) {
+    return String(value ?? '').replace(/\D/g, '');
+}
+exports.phoneZodSchema = _z
+    .string()
+    .trim()
+    .transform((v) => sanitizePhoneDigits(v))
+    .refine((v) => v.length >= 10 && v.length <= 12, 'Enter a valid 10-digit mobile number');
 class AppError extends Error {
     statusCode;
     code;

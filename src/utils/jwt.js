@@ -7,6 +7,8 @@ exports.signAccessToken = signAccessToken;
 exports.signRefreshToken = signRefreshToken;
 exports.verifyAccessToken = verifyAccessToken;
 exports.verifyRefreshToken = verifyRefreshToken;
+exports.signTwoFactorToken = signTwoFactorToken;
+exports.verifyTwoFactorToken = verifyTwoFactorToken;
 exports.hashToken = hashToken;
 exports.generateOtp = generateOtp;
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
@@ -27,6 +29,16 @@ function verifyAccessToken(token) {
 }
 function verifyRefreshToken(token) {
     return jsonwebtoken_1.default.verify(token, env_1.env.jwtRefreshSecret);
+}
+function signTwoFactorToken(userId) {
+    return jsonwebtoken_1.default.sign({ sub: String(userId), purpose: '2FA_PENDING' }, env_1.env.jwtAccessSecret, { expiresIn: '10m' });
+}
+function verifyTwoFactorToken(token) {
+    const decoded = jsonwebtoken_1.default.verify(token, env_1.env.jwtAccessSecret);
+    if (!decoded || decoded.purpose !== '2FA_PENDING' || !decoded.sub) {
+        throw new Error('Invalid 2FA token');
+    }
+    return decoded;
 }
 function hashToken(token) {
     return crypto_1.default.createHash('sha256').update(token).digest('hex');

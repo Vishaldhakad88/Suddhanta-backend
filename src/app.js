@@ -14,6 +14,7 @@ const morgan_1 = __importDefault(require("morgan"));
 const path_1 = __importDefault(require("path"));
 const env_1 = require("./config/env");
 const errorHandler_1 = require("./middleware/errorHandler");
+const sanitize_1 = require("./middleware/sanitize");
 const adminRoutes_1 = __importDefault(require("./routes/adminRoutes"));
 const authRoutes_1 = __importDefault(require("./routes/authRoutes"));
 const catalogRoutes_1 = __importDefault(require("./routes/catalogRoutes"));
@@ -29,16 +30,28 @@ const pushRoutes_1 = __importDefault(require("./routes/pushRoutes"));
 const reportRoutes_1 = __importDefault(require("./routes/reportRoutes"));
 function createApp() {
     const app = (0, express_1.default)();
-    app.use((0, helmet_1.default)({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+    app.disable('x-powered-by');
+    app.use((0, helmet_1.default)({
+        crossOriginResourcePolicy: { policy: 'cross-origin' },
+        frameguard: { action: 'deny' },
+        referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+        hsts: env_1.env.nodeEnv === 'production' ? { maxAge: 31536000, includeSubDomains: true } : false,
+    }));
+    const extraOrigins = String(process.env.CORS_ORIGINS || '')
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean);
     const allowedOrigins = [
         env_1.env.clientUrl,
         'https://suddhanta.vercel.app',
+        'https://suddhanta-frontend.vercel.app',
         'http://localhost:5173',
+        'http://localhost:4173',
+        ...extraOrigins,
     ].filter(Boolean);
     app.use((0, cors_1.default)({
         origin: (origin, callback) => {
-            const isProjectPreview = typeof origin === 'string' && /^https:\/\/suddhanta(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(origin);
-            if (!origin || allowedOrigins.includes(origin) || isProjectPreview) {
+            if (!origin || allowedOrigins.includes(origin)) {
                 return callback(null, true);
             }
             return callback(new Error('CORS origin not allowed'));
@@ -47,8 +60,9 @@ function createApp() {
     }));
     app.use((0, compression_1.default)());
     app.use(express_1.default.json({ limit: '5mb' }));
-    app.use(express_1.default.urlencoded({ extended: true }));
+    app.use(express_1.default.urlencoded({ extended: true, limit: '5mb' }));
     app.use((0, cookie_parser_1.default)());
+    app.use(sanitize_1.sanitizeRequest);
     if (env_1.env.nodeEnv !== 'test') {
         app.use((0, morgan_1.default)('dev'));
     }
@@ -58,7 +72,14 @@ function createApp() {
         standardHeaders: true,
         legacyHeaders: false,
     }));
-    app.use('/uploads', express_1.default.static(path_1.default.resolve(process.cwd(), 'uploads')));
+    app.use('/uploads', (req, res, next) => {
+        const lowerPath = String(req.path || '').toLowerCase();
+        if (/\.(html?|svg|js|mjs|cjs|php|exe|sh|bat)$/i.test(lowerPath)) {
+            return res.status(403).json({ success: false, message: 'Forbidden file type', code: 'FORBIDDEN' });
+        }
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        next();
+    }, express_1.default.static(path_1.default.resolve(process.cwd(), 'uploads'), { dotfiles: 'deny', index: false }));
     app.get('/api/health', (_req, res) => {
         res.json({ success: true, service: 'Suddhanta Dairy API', timestamp: new Date().toISOString() });
     });

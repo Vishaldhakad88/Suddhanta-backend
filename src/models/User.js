@@ -59,6 +59,12 @@ const userSchema = new mongoose_1.Schema({
     resetPasswordOtpHash: { type: String, default: null, select: false },
     resetPasswordExpiresAt: { type: Date, default: null, select: false },
     resetPasswordAttempts: { type: Number, default: 0, select: false },
+    failedLoginAttempts: { type: Number, default: 0, select: false },
+    lockUntil: { type: Date, default: null, select: false },
+    twoFactorEnabled: { type: Boolean, default: false },
+    twoFactorOtpHash: { type: String, default: null, select: false },
+    twoFactorOtpExpiresAt: { type: Date, default: null, select: false },
+    twoFactorOtpAttempts: { type: Number, default: 0, select: false },
     lastLoginAt: { type: Date, default: null },
     createdBy: { type: mongoose_1.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true, collection: 'users' });

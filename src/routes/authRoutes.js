@@ -15,6 +15,8 @@ const authStrictLimiter = rateLimit({
 });
 router.post('/register', authStrictLimiter, (0, validate_1.validateBody)(authController_1.registerSchema), authController_1.registerCustomer);
 router.post('/login', authStrictLimiter, (0, validate_1.validateBody)(authController_1.loginSchema), authController_1.login);
+router.post('/verify-2fa', authStrictLimiter, (0, validate_1.validateBody)(authController_1.verifyTwoFactorSchema), authController_1.verifyTwoFactor);
+router.post('/2fa/toggle', auth_1.authenticate, (0, validate_1.validateBody)(authController_1.toggleTwoFactorSchema), authController_1.toggleTwoFactor);
 router.post('/refresh', authController_1.refresh);
 router.post('/logout', auth_1.optionalAuthenticate, authController_1.logout);
 router.get('/me', auth_1.authenticate, authController_1.getMe);

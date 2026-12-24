@@ -42,6 +42,8 @@ const eventOrderSchema = new mongoose_1.default.Schema({
     payments: { type: [eventPaymentSchema], default: [] },
     status: { type: String, enum: ['BOOKED', 'PREPARING', 'READY', 'DELIVERED', 'CANCELLED'], default: 'BOOKED' },
     notes: { type: String, default: '', trim: true },
+    lastEveningReminderDate: { type: String, default: '' },
+    lastMorningReminderDate: { type: String, default: '' },
     createdBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User', default: null },
     isDeleted: { type: Boolean, default: false },
 }, { timestamps: true, collection: 'eventOrders' });

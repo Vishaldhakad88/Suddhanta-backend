@@ -66,6 +66,7 @@ async function authenticate(req, _res, next) {
             plantId: effectivePlantId,
             shopId: effectiveShopId,
             customerId: user.customerId ? String(user.customerId) : null,
+            twoFactorEnabled: Boolean(user.twoFactorEnabled),
             isImpersonating,
             originalRole,
         };

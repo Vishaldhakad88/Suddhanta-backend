@@ -39,7 +39,7 @@ exports.createPlantSchema = zod_1.z.object({
     city: zod_1.z.string().min(2),
     state: zod_1.z.string().optional().default(''),
     pincode: zod_1.z.string().optional().default(''),
-    phone: zod_1.z.string().min(8),
+    phone: apiResponse_1.phoneZodSchema,
     email: zod_1.z.string().email().optional().or(zod_1.z.literal('')).default(''),
     capacityLitresPerDay: zod_1.z.coerce.number().min(0).optional().default(5000),
     managerName: zod_1.z.string().optional().default(''),
@@ -51,7 +51,7 @@ exports.createShopSchema = zod_1.z.object({
     city: zod_1.z.string().min(2),
     state: zod_1.z.string().optional().default(''),
     pincode: zod_1.z.string().optional().default(''),
-    phone: zod_1.z.string().min(8),
+    phone: apiResponse_1.phoneZodSchema,
     email: zod_1.z.string().email().optional().or(zod_1.z.literal('')).default(''),
     linkedPlantId: zod_1.z.string().nullable().optional().default(null),
     upiId: zod_1.z.string().optional().default(''),
@@ -61,8 +61,8 @@ exports.createShopSchema = zod_1.z.object({
 exports.createStaffUserSchema = zod_1.z.object({
     name: zod_1.z.string().min(2),
     email: zod_1.z.string().email(),
-    phone: zod_1.z.string().min(8),
-    password: zod_1.z.string().min(6),
+    phone: apiResponse_1.phoneZodSchema,
+    password: zod_1.z.string().min(8, 'Password must be at least 8 characters'),
     role: zod_1.z.enum([
         constants_1.ROLES.SUPER_ADMIN,
         constants_1.ROLES.PLANT_ADMIN,

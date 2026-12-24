@@ -27,11 +27,21 @@ const constants_1 = require("../utils/constants");
 const jwt_1 = require("../utils/jwt");
 const transaction_1 = require("../utils/transaction");
 exports.registerSchema = zod_1.z.object({
-    name: zod_1.z.string().min(2).max(100),
-    email: zod_1.z.string().email(),
-    phone: zod_1.z.string().min(8).max(15),
-    password: zod_1.z.string().min(6).max(100),
+    name: zod_1.z.string().trim().min(2).max(100),
+    email: zod_1.z.string().trim().email(),
+    phone: apiResponse_1.phoneZodSchema,
+    password: zod_1.z.string().min(8, 'Password must be at least 8 characters').max(100),
 });
+exports.verifyTwoFactorSchema = zod_1.z.object({
+    tempToken: zod_1.z.string().min(10),
+    otp: zod_1.z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit 2FA OTP'),
+});
+exports.toggleTwoFactorSchema = zod_1.z.object({
+    enabled: zod_1.z.boolean(),
+    password: zod_1.z.string().optional().default(''),
+});
+exports.verifyTwoFactor = verifyTwoFactor;
+exports.toggleTwoFactor = toggleTwoFactor;
 exports.loginSchema = zod_1.z.object({
     email: zod_1.z.string().email(),
     password: zod_1.z.string().min(1),
@@ -181,16 +191,49 @@ async function registerCustomer(req, res, next) {
 async function login(req, res, next) {
     try {
         const { email, password } = req.body;
-        const user = await models_1.User.findOne({ email: email.toLowerCase().trim(), isDeleted: false }).select('+passwordHash');
+        const user = await models_1.User.findOne({ email: email.toLowerCase().trim(), isDeleted: false }).select('+passwordHash +failedLoginAttempts +lockUntil');
         if (!user) {
             return next(new apiResponse_1.AppError('Invalid email or password', 401, 'INVALID_CREDENTIALS'));
         }
         if (!user.isActive) {
             return next(new apiResponse_1.AppError('Your account has been deactivated. Contact administrator.', 403, 'ACCOUNT_INACTIVE'));
         }
+        if (user.lockUntil && new Date(user.lockUntil).getTime() > Date.now()) {
+            const minsLeft = Math.max(1, Math.ceil((new Date(user.lockUntil).getTime() - Date.now()) / 60000));
+            return next(new apiResponse_1.AppError(`Account temporarily locked due to too many failed attempts. Try again in ${minsLeft} minute(s).`, 423, 'ACCOUNT_LOCKED'));
+        }
         const isValid = await bcryptjs_1.default.compare(password, user.passwordHash);
         if (!isValid) {
+            const attempts = Number(user.failedLoginAttempts || 0) + 1;
+            const shouldLock = attempts >= 5;
+            await models_1.User.updateOne({ _id: user._id }, {
+                $set: {
+                    failedLoginAttempts: shouldLock ? 0 : attempts,
+                    lockUntil: shouldLock ? new Date(Date.now() + 15 * 60 * 1000) : null,
+                },
+            });
+            await (0, auditService_1.recordAuditLog)({
+                organizationId: String(user.organizationId),
+                actorUserId: String(user._id),
+                actorRole: user.role,
+                plantId: user.plantId ? String(user.plantId) : null,
+                shopId: user.shopId ? String(user.shopId) : null,
+                action: shouldLock ? 'ACCOUNT_LOCKED' : 'FAILED_LOGIN',
+                entityType: 'User',
+                entityId: String(user._id),
+                ipAddress: req.ip || '',
+                userAgent: req.headers['user-agent'] || '',
+            }).catch(() => {});
+            if (shouldLock) {
+                return next(new apiResponse_1.AppError('Account temporarily locked for 15 minutes due to 5 failed login attempts.', 423, 'ACCOUNT_LOCKED'));
+            }
             return next(new apiResponse_1.AppError('Invalid email or password', 401, 'INVALID_CREDENTIALS'));
+        }
+        if (user.failedLoginAttempts || user.lockUntil) {
+            await models_1.User.updateOne({ _id: user._id }, { $set: { failedLoginAttempts: 0, lockUntil: null, lastLoginAt: new Date() } });
+        }
+        else {
+            await models_1.User.updateOne({ _id: user._id }, { $set: { lastLoginAt: new Date() } });
         }
         const [plant, shop] = await Promise.all([
             user.plantId ? models_1.Plant.findById(user.plantId).select('name code city isActive isDeleted').lean() : null,
@@ -201,6 +244,36 @@ async function login(req, res, next) {
         }
         if (user.plantId && (!plant || plant.isDeleted || !plant.isActive)) {
             return next(new apiResponse_1.AppError('Your assigned plant has been deactivated. Contact Super Admin.', 403, 'PLANT_INACTIVE'));
+        }
+        if (user.twoFactorEnabled && [constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.SHOP_ADMIN].includes(user.role)) {
+            const otp = (0, jwt_1.generateOtp)(6);
+            await models_1.User.updateOne({ _id: user._id }, {
+                $set: {
+                    twoFactorOtpHash: (0, jwt_1.hashToken)(otp),
+                    twoFactorOtpExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+                    twoFactorOtpAttempts: 0,
+                },
+            });
+            try {
+                await (0, emailService_1.sendTwoFactorOtpEmail)({
+                    to: user.email,
+                    name: user.name,
+                    otp,
+                    expiresMinutes: 10,
+                });
+            }
+            catch (mailErr) {
+                console.error('2FA email send failed:', mailErr);
+                return next(new apiResponse_1.AppError('Could not send 2FA OTP email. Check SMTP settings or try again.', 500, 'EMAIL_SEND_FAILED'));
+            }
+            const [local, domain] = String(user.email).split('@');
+            const maskedEmail = domain ? `${local.slice(0, 2)}***@${domain}` : user.email;
+            const tempToken = (0, jwt_1.signTwoFactorToken)(String(user._id));
+            return (0, apiResponse_1.sendSuccess)(res, {
+                requires2FA: true,
+                email: maskedEmail,
+                tempToken,
+            }, '6-digit 2FA OTP sent to your registered email');
         }
         const { accessToken, refreshToken } = await issueSessionTokens(String(user._id));
         setRefreshCookie(res, refreshToken);
@@ -331,6 +404,120 @@ async function getMe(req, res, next) {
             req.user.shopId ? models_1.Shop.findById(req.user.shopId).select('name code city address phone upiId').lean() : null,
         ]);
         return (0, apiResponse_1.sendSuccess)(res, { ...req.user, plant, shop });
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function verifyTwoFactor(req, res, next) {
+    try {
+        const { tempToken, otp } = req.body;
+        let decoded;
+        try {
+            decoded = (0, jwt_1.verifyTwoFactorToken)(tempToken);
+        }
+        catch {
+            return next(new apiResponse_1.AppError('2FA session expired. Please login again.', 401, 'TWO_FA_EXPIRED'));
+        }
+        const user = await models_1.User.findOne({ _id: decoded.sub, isDeleted: false }).select('+twoFactorOtpHash +twoFactorOtpExpiresAt +twoFactorOtpAttempts');
+        if (!user || !user.isActive) {
+            return next(new apiResponse_1.AppError('Account is inactive or does not exist', 401, 'UNAUTHORIZED'));
+        }
+        if (!user.twoFactorOtpHash || !user.twoFactorOtpExpiresAt || new Date(user.twoFactorOtpExpiresAt).getTime() < Date.now()) {
+            return next(new apiResponse_1.AppError('2FA OTP has expired. Please login again.', 401, 'OTP_EXPIRED'));
+        }
+        if (Number(user.twoFactorOtpAttempts || 0) >= 5) {
+            return next(new apiResponse_1.AppError('Too many invalid OTP attempts. Please login again.', 429, 'OTP_ATTEMPTS_EXCEEDED'));
+        }
+        const hashed = (0, jwt_1.hashToken)(String(otp).trim());
+        if (hashed !== user.twoFactorOtpHash) {
+            await models_1.User.updateOne({ _id: user._id }, { $inc: { twoFactorOtpAttempts: 1 } });
+            return next(new apiResponse_1.AppError('Invalid 2FA OTP code. Please try again.', 401, 'INVALID_OTP'));
+        }
+        await models_1.User.updateOne({ _id: user._id }, {
+            $set: {
+                twoFactorOtpHash: null,
+                twoFactorOtpExpiresAt: null,
+                twoFactorOtpAttempts: 0,
+                lastLoginAt: new Date(),
+            },
+        });
+        const [plant, shop] = await Promise.all([
+            user.plantId ? models_1.Plant.findById(user.plantId).select('name code city isActive isDeleted').lean() : null,
+            user.shopId ? models_1.Shop.findById(user.shopId).select('name code city upiId isActive isDeleted').lean() : null,
+        ]);
+        const { accessToken, refreshToken } = await issueSessionTokens(String(user._id));
+        setRefreshCookie(res, refreshToken);
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: String(user.organizationId),
+            actorUserId: String(user._id),
+            actorRole: user.role,
+            plantId: user.plantId ? String(user.plantId) : null,
+            shopId: user.shopId ? String(user.shopId) : null,
+            action: 'USER_LOGIN_2FA',
+            entityType: 'User',
+            entityId: String(user._id),
+            ipAddress: req.ip || '',
+            userAgent: req.headers['user-agent'] || '',
+        }).catch(() => {});
+        return (0, apiResponse_1.sendSuccess)(res, {
+            accessToken,
+            refreshToken,
+            user: {
+                id: String(user._id),
+                organizationId: String(user.organizationId),
+                name: user.name,
+                email: user.email,
+                phone: user.phone,
+                role: user.role,
+                plantId: user.plantId ? String(user.plantId) : null,
+                shopId: user.shopId ? String(user.shopId) : null,
+                customerId: user.customerId ? String(user.customerId) : null,
+                twoFactorEnabled: Boolean(user.twoFactorEnabled),
+                plant: plant ? { id: String(plant._id), name: plant.name, code: plant.code, city: plant.city } : null,
+                shop: shop ? { id: String(shop._id), name: shop.name, code: shop.code, city: shop.city, upiId: shop.upiId } : null,
+            },
+        }, '2FA verified. Login successful!');
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function toggleTwoFactor(req, res, next) {
+    try {
+        if (!req.user || ![constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.SHOP_ADMIN].includes(req.user.role)) {
+            return next(new apiResponse_1.AppError('Only Admin accounts can manage 2FA', 403, 'FORBIDDEN'));
+        }
+        const { enabled, password } = req.body;
+        const user = await models_1.User.findById(req.user.id).select('+passwordHash');
+        if (!user) {
+            return next(new apiResponse_1.AppError('User not found', 404, 'USER_NOT_FOUND'));
+        }
+        if (enabled && !(0, env_1.isSmtpConfigured)()) {
+            return next(new apiResponse_1.AppError('SMTP email service must be configured before enabling Email OTP 2FA', 400, 'SMTP_NOT_CONFIGURED'));
+        }
+        if (!enabled) {
+            if (!password) {
+                return next(new apiResponse_1.AppError('Enter your current password to disable 2FA', 400, 'PASSWORD_REQUIRED'));
+            }
+            const ok = await bcryptjs_1.default.compare(password, user.passwordHash);
+            if (!ok) {
+                return next(new apiResponse_1.AppError('Incorrect password', 401, 'INVALID_PASSWORD'));
+            }
+        }
+        user.twoFactorEnabled = Boolean(enabled);
+        await user.save();
+        await (0, auditService_1.recordAuditLog)({
+            organizationId: String(user.organizationId),
+            actorUserId: String(user._id),
+            actorRole: user.role,
+            action: enabled ? 'ENABLE_2FA' : 'DISABLE_2FA',
+            entityType: 'User',
+            entityId: String(user._id),
+            ipAddress: req.ip || '',
+            userAgent: req.headers['user-agent'] || '',
+        }).catch(() => {});
+        return (0, apiResponse_1.sendSuccess)(res, { twoFactorEnabled: user.twoFactorEnabled }, enabled ? 'Two-Factor Authentication (Email OTP) enabled!' : 'Two-Factor Authentication disabled.');
     }
     catch (err) {
         next(err);
