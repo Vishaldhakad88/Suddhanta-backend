@@ -40,6 +40,7 @@ __exportStar(require("./Invoice"), exports);
 __exportStar(require("./CustomerLedger"), exports);
 __exportStar(require("./Order"), exports);
 __exportStar(require("./OrderItem"), exports);
+__exportStar(require("./EventOrder"), exports);
 __exportStar(require("./OrderAssignment"), exports);
 __exportStar(require("./OrderStatusHistory"), exports);
 __exportStar(require("./Payment"), exports);

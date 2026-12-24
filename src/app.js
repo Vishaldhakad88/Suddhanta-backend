@@ -18,6 +18,7 @@ const adminRoutes_1 = __importDefault(require("./routes/adminRoutes"));
 const authRoutes_1 = __importDefault(require("./routes/authRoutes"));
 const catalogRoutes_1 = __importDefault(require("./routes/catalogRoutes"));
 const customerRoutes_1 = __importDefault(require("./routes/customerRoutes"));
+const eventOrderRoutes_1 = __importDefault(require("./routes/eventOrderRoutes"));
 const galaRoutes_1 = __importDefault(require("./routes/galaRoutes"));
 const inventoryRoutes_1 = __importDefault(require("./routes/inventoryRoutes"));
 const notificationRoutes_1 = __importDefault(require("./routes/notificationRoutes"));
@@ -70,6 +71,7 @@ function createApp() {
     app.use('/api/v1/customers', customerRoutes_1.default);
     app.use('/api/v1/gala', galaRoutes_1.default);
     app.use('/api/v1/orders', orderRoutes_1.default);
+    app.use('/api/v1/event-orders', eventOrderRoutes_1.default);
     app.use('/api/v1/reports', reportRoutes_1.default);
     app.use('/api/v1/notifications', notificationRoutes_1.default);
     app.use('/api/v1/push', pushRoutes_1.default);
