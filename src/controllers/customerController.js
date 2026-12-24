@@ -642,11 +642,17 @@ async function downloadLedgerPdf(req, res, next) {
         const periodLabel = req.query.startDate || req.query.endDate
             ? `${req.query.startDate || 'Start'} to ${req.query.endDate || 'Today'}`
             : 'All Recorded Dates';
+        const totalPaid = Number(entries.reduce((s, e) => {
+            if (e.entryType === 'PAYMENT')
+                return s + Number(e.creditAmount || 0);
+            return s;
+        }, 0).toFixed(2));
         const pdf = await (0, pdfGenerator_1.buildLedgerStatementPdfBuffer)({
             shopName: locDoc?.name || (isPlant ? 'Suddhanta Dairy Plant' : 'Suddhanta Dairy Shop'),
             customerName: customer.name,
             customerPhone: customer.phone,
             outstanding: acc?.currentOutstanding || 0,
+            totalPaid,
             periodLabel,
             productSummary,
             purchaseHistory,

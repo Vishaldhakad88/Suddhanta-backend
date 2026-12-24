@@ -635,11 +635,27 @@ async function createSupplier(req, res, next) {
                 return next(new apiResponse_1.AppError(`Farmer / Supplier ID "${farmerCode}" is already assigned to ${dup.name}`, 409, 'DUPLICATE_FARMER_CODE'));
             }
         }
-        else {
-            const prefix = req.body.supplierType === 'FARMER' ? 'KIS' : 'SUP';
+        else if (req.body.supplierType === 'FARMER') {
             const existingCodes = await models_1.Supplier.find({
                 organizationId: req.scope.organizationId,
-                farmerCode: new RegExp(`^${prefix}-\\d+$`, 'i'),
+                supplierType: 'FARMER',
+                isDeleted: { $ne: true },
+                farmerCode: /^\d+$/,
+            })
+                .select('farmerCode')
+                .lean();
+            let maxNum = 0;
+            for (const row of existingCodes) {
+                const n = Number(row.farmerCode || 0);
+                if (Number.isFinite(n) && n > maxNum)
+                    maxNum = n;
+            }
+            farmerCode = String(maxNum + 1);
+        }
+        else {
+            const existingCodes = await models_1.Supplier.find({
+                organizationId: req.scope.organizationId,
+                farmerCode: /^SUP-\d+$/i,
             })
                 .select('farmerCode')
                 .lean();
@@ -649,7 +665,7 @@ async function createSupplier(req, res, next) {
                 if (n > maxNum)
                     maxNum = n;
             }
-            farmerCode = `${prefix}-${String(maxNum + 1).padStart(3, '0')}`;
+            farmerCode = `SUP-${String(maxNum + 1).padStart(3, '0')}`;
         }
         const created = await models_1.Supplier.create({
             ...req.body,
@@ -1271,11 +1287,32 @@ async function downloadMilkCollectionsPdf(req, res, next) {
         if (Object.keys(dateFilter).length > 0) {
             filter.collectionDate = dateFilter;
         }
-        const [collections, orgDoc, locDoc] = await Promise.all([
+        const reportMode = String(req.query.mode || 'FARMER_SUMMARY').toUpperCase();
+        const paymentFilter = {
+            organizationId: req.scope.organizationId,
+            referenceType: 'FARMER_SETTLEMENT',
+            status: 'COMPLETED',
+            ...(Object.keys(dateFilter).length > 0 ? { createdAt: dateFilter } : {}),
+            ...(filter.supplierId ? { supplierId: filter.supplierId } : {}),
+        };
+        if (filter.shopId) {
+            paymentFilter.shopId = filter.shopId;
+        }
+        else if (filter.plantId) {
+            paymentFilter.plantId = filter.plantId;
+            paymentFilter.shopId = null;
+        }
+        const [collections, settlementPayments, orgDoc, locDoc] = await Promise.all([
             models_1.MilkCollection.find(filter)
                 .populate('supplierId', 'name phone farmerCode')
                 .sort({ collectionDate: -1, createdAt: 1 })
                 .lean(),
+            reportMode === 'FARMER_SUMMARY'
+                ? models_1.Payment.find(paymentFilter)
+                    .populate('supplierId', 'name phone farmerCode')
+                    .select('supplierId amount createdAt')
+                    .lean()
+                : Promise.resolve([]),
             models_1.Organization.findById(req.scope.organizationId).select('name').lean().catch(() => null),
             filter.shopId
                 ? models_1.Shop.findById(filter.shopId).select('name').lean().catch(() => null)
@@ -1284,13 +1321,89 @@ async function downloadMilkCollectionsPdf(req, res, next) {
                     : Promise.resolve(null),
         ]);
         const periodLabel = startDate === endDate ? startDate : `${startDate} to ${endDate}`;
+        const safePeriod = periodLabel.replace(/[^a-zA-Z0-9._-]/g, '-');
+        if (reportMode === 'FARMER_SUMMARY') {
+            const farmerMap = new Map();
+            const getOrCreate = (sup) => {
+                const sid = String(sup?._id || sup || 'UNKNOWN');
+                let entry = farmerMap.get(sid);
+                if (!entry) {
+                    entry = {
+                        supplierId: sid,
+                        farmerCode: sup?.farmerCode || '',
+                        name: sup?.name || 'Unknown Farmer',
+                        phone: sup?.phone || '',
+                        entriesCount: 0,
+                        totalLitres: 0,
+                        fatWeighted: 0,
+                        snfWeighted: 0,
+                        totalAmount: 0,
+                        spotPaid: 0,
+                        settlementPaid: 0,
+                        totalPaid: 0,
+                    };
+                    farmerMap.set(sid, entry);
+                }
+                return entry;
+            };
+            for (const c of collections) {
+                if (c.qualityStatus && c.qualityStatus !== 'ACCEPTED')
+                    continue;
+                const sup = c.supplierId && typeof c.supplierId === 'object' ? c.supplierId : null;
+                const row = getOrCreate(sup);
+                const qty = Number(c.quantityLitres || 0);
+                row.entriesCount += 1;
+                row.totalLitres += qty;
+                row.fatWeighted += Number(c.fatPercent || 0) * qty;
+                row.snfWeighted += Number(c.snfPercent ?? 0) * qty;
+                row.totalAmount += Number(c.totalAmount || 0);
+                row.spotPaid += Number(c.paidAmount || 0);
+            }
+            for (const p of settlementPayments) {
+                const sup = p.supplierId && typeof p.supplierId === 'object' ? p.supplierId : null;
+                const row = getOrCreate(sup);
+                row.settlementPaid += Number(p.amount || 0);
+            }
+            const farmerSummaries = [...farmerMap.values()]
+                .map((r) => {
+                    const totalLitres = Number(r.totalLitres.toFixed(2));
+                    const totalAmount = Number(r.totalAmount.toFixed(2));
+                    const totalPaid = Number((r.spotPaid + r.settlementPaid).toFixed(2));
+                    const avgFat = totalLitres > 0 ? Number((r.fatWeighted / totalLitres).toFixed(2)) : 0;
+                    const avgSnf = totalLitres > 0 ? Number((r.snfWeighted / totalLitres).toFixed(2)) : 0;
+                    return {
+                        ...r,
+                        totalLitres,
+                        totalAmount,
+                        totalPaid,
+                        avgFat,
+                        avgSnf,
+                    };
+                })
+                .sort((a, b) => {
+                    const ca = String(a.farmerCode || 'ZZZZZ');
+                    const cb = String(b.farmerCode || 'ZZZZZ');
+                    const cmp = ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
+                    if (cmp !== 0)
+                        return cmp;
+                    return String(a.name || '').localeCompare(String(b.name || ''));
+                });
+            const pdf = await (0, pdfGenerator_1.buildFarmerMilkSummaryReportPdfBuffer)({
+                orgName: orgDoc?.name ? String(orgDoc.name).toUpperCase() : 'SUDDHANTA DAIRY',
+                locationName: locDoc?.name || '',
+                periodLabel,
+                farmerSummaries,
+            });
+            res.setHeader('Content-Type', 'application/pdf');
+            res.setHeader('Content-Disposition', `attachment; filename="milk-farmer-summary-${safePeriod}.pdf"`);
+            return res.send(pdf);
+        }
         const pdf = await (0, pdfGenerator_1.buildMilkCollectionReportPdfBuffer)({
             orgName: orgDoc?.name ? String(orgDoc.name).toUpperCase() : 'SUDDHANTA DAIRY',
             locationName: locDoc?.name || '',
             periodLabel,
             collections,
         });
-        const safePeriod = periodLabel.replace(/[^a-zA-Z0-9._-]/g, '-');
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="milk-collection-${safePeriod}.pdf"`);
         return res.send(pdf);

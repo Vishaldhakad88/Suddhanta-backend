@@ -8,6 +8,7 @@ exports.buildInvoicePdfBuffer = buildInvoicePdfBuffer;
 exports.buildLedgerStatementPdfBuffer = buildLedgerStatementPdfBuffer;
 exports.buildFarmerLedgerPdfBuffer = buildFarmerLedgerPdfBuffer;
 exports.buildMilkCollectionReportPdfBuffer = buildMilkCollectionReportPdfBuffer;
+exports.buildFarmerMilkSummaryReportPdfBuffer = buildFarmerMilkSummaryReportPdfBuffer;
 const pdfkit_1 = __importDefault(require("pdfkit"));
 const qrcode_1 = __importDefault(require("qrcode"));
 async function generateUpiQrDataUrl(params) {
@@ -106,123 +107,87 @@ function buildLedgerStatementPdfBuffer(params) {
                 doc.y = 40;
             }
         };
-        doc.fillColor('#166534').fontSize(17).font('Helvetica-Bold').text('SUDDHANTA DAIRY — CUSTOMER STATEMENT & ITEM HISTORY');
+        const productSummary = Array.isArray(params.productSummary) ? params.productSummary : [];
+        const totalProductAmount = productSummary.reduce((s, p) => s + Number(p.totalAmount || 0), 0);
+        const totalPaid = Number(params.totalPaid || 0);
+        const balVal = Number(params.outstanding || 0);
+
+        doc.fillColor('#166534').fontSize(17).font('Helvetica-Bold').text('SUDDHANTA DAIRY — CUSTOMER LEDGER SUMMARY', 40, 40);
         doc.fillColor('#1F2937').fontSize(9.5).font('Helvetica').text(`Location: ${params.shopName}`);
         doc.text(`Customer: ${params.customerName} (${params.customerPhone})`);
         doc.text(`Period: ${params.periodLabel || 'All Recorded Dates'}  |  Generated: ${new Date().toLocaleString('en-IN')}`);
-        const balVal = Number(params.outstanding || 0);
-        doc.font('Helvetica-Bold').fillColor(balVal < 0 ? '#166534' : balVal > 0 ? '#B91C1C' : '#1F2937').text(
-            balVal < 0
-                ? `Current Advance Balance (Pre-Paid): Rs.${Math.abs(balVal).toFixed(2)}`
-                : `Current Outstanding Balance: Rs.${balVal.toFixed(2)}`
-        );
-        doc.moveDown(0.8);
+        doc.moveDown(0.7);
 
-        const productSummary = Array.isArray(params.productSummary) ? params.productSummary : [];
-        if (productSummary.length > 0) {
-            ensureSpace(65);
-            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Product-wise Total Purchased', 40, doc.y);
-            doc.moveDown(0.3);
+        // Summary Cards
+        const cardY = doc.y;
+        const cardW = 124;
+        const cardGap = 6;
+        const cards = [
+            { label: 'TOTAL PRODUCTS', value: `${productSummary.length} item(s)` },
+            { label: 'TOTAL PURCHASE', value: `Rs.${totalProductAmount.toFixed(2)}` },
+            { label: 'TOTAL PAID / ADV', value: `Rs.${totalPaid.toFixed(2)}` },
+            {
+                label: balVal < 0 ? 'ADVANCE BALANCE' : 'PENDING DUE',
+                value: `Rs.${Math.abs(balVal).toFixed(2)}`,
+            },
+        ];
+        cards.forEach((c, i) => {
+            const x = 40 + i * (cardW + cardGap);
+            doc.rect(x, cardY, cardW, 40).fill('#F0FDF4').strokeColor('#BBF7D0').lineWidth(0.6).stroke();
+            doc.fillColor('#64748B').font('Helvetica-Bold').fontSize(7).text(c.label, x + 7, cardY + 7, { width: cardW - 14 });
+            doc.fillColor(i === 3 && balVal > 0 ? '#B91C1C' : '#14532D').font('Helvetica-Bold').fontSize(11).text(c.value, x + 7, cardY + 20, { width: cardW - 14 });
+        });
+        doc.y = cardY + 54;
+
+        doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11.5).text('Product-wise Total Purchased (1 Row / Product)', 40, doc.y);
+        doc.moveDown(0.4);
+
+        const drawHeader = () => {
             const pTop = doc.y;
-            doc.rect(40, pTop, 515, 20).fill('#14532D');
-            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8.5);
-            doc.text('Product', 46, pTop + 6, { width: 220 });
-            doc.text('Total Quantity', 270, pTop + 6, { width: 110, align: 'right' });
-            doc.text('Bills', 385, pTop + 6, { width: 55, align: 'right' });
-            doc.text('Total Amount', 445, pTop + 6, { width: 102, align: 'right' });
-            doc.y = pTop + 24;
+            doc.rect(40, pTop, 515, 22).fill('#14532D');
+            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(9);
+            doc.text('Product Name', 48, pTop + 6.5, { width: 230 });
+            doc.text('Total Quantity', 282, pTop + 6.5, { width: 110, align: 'right' });
+            doc.text('Bills', 396, pTop + 6.5, { width: 50, align: 'right' });
+            doc.text('Total Amount', 450, pTop + 6.5, { width: 97, align: 'right' });
+            doc.y = pTop + 26;
+        };
+        drawHeader();
+
+        if (!productSummary.length) {
+            doc.fillColor('#64748B').font('Helvetica').fontSize(10).text('No product purchases found for the selected period.', 40, doc.y + 14, { width: 515, align: 'center' });
+        }
+        else {
             for (let idx = 0; idx < productSummary.length; idx += 1) {
                 const p = productSummary[idx];
-                const rowH = Math.max(17, doc.heightOfString(String(p.productName || '-'), { width: 220 }) + 5);
-                ensureSpace(rowH);
+                const nameText = String(p.productName || '-');
+                doc.font('Helvetica').fontSize(9.5);
+                const rowH = Math.max(20, doc.heightOfString(nameText, { width: 230 }) + 7);
+                if (doc.y + rowH > 760) {
+                    doc.addPage();
+                    doc.y = 40;
+                    drawHeader();
+                }
                 const rowY = doc.y;
                 if (idx % 2 === 1) {
                     doc.rect(40, rowY - 2, 515, rowH).fill('#F8FAFC');
                 }
-                doc.fillColor('#1F2937').font('Helvetica').fontSize(8.5);
-                doc.text(String(p.productName || '-'), 46, rowY, { width: 220 });
-                doc.font('Helvetica-Bold').text(`${p.totalQuantity} ${p.unit}`, 270, rowY, { width: 110, align: 'right' });
-                doc.font('Helvetica').text(String(p.billsCount || 0), 385, rowY, { width: 55, align: 'right' });
-                doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(p.totalAmount || 0).toFixed(2)}`, 445, rowY, { width: 102, align: 'right' });
+                doc.fillColor('#1F2937').font('Helvetica').fontSize(9.5);
+                doc.text(nameText, 48, rowY, { width: 230 });
+                doc.font('Helvetica-Bold').text(`${p.totalQuantity} ${p.unit || ''}`.trim(), 282, rowY, { width: 110, align: 'right' });
+                doc.font('Helvetica').text(String(p.billsCount || 0), 396, rowY, { width: 50, align: 'right' });
+                doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(p.totalAmount || 0).toFixed(2)}`, 450, rowY, { width: 97, align: 'right' });
                 doc.y = rowY + rowH;
             }
-            doc.moveDown(0.8);
+
+            ensureSpace(30);
+            const totY = doc.y + 4;
+            doc.rect(40, totY, 515, 24).fill('#DCFCE7');
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(9.5);
+            doc.text(`GRAND TOTAL (${productSummary.length} Products)`, 48, totY + 7, { width: 280 });
+            doc.text(`Rs.${totalProductAmount.toFixed(2)}`, 450, totY + 7, { width: 97, align: 'right' });
         }
 
-        const purchaseHistory = Array.isArray(params.purchaseHistory) ? params.purchaseHistory : [];
-        if (purchaseHistory.length > 0) {
-            ensureSpace(70);
-            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Date-wise Item Purchase History', 40, doc.y);
-            doc.moveDown(0.3);
-            const drawHistHeader = () => {
-                const hTop = doc.y;
-                doc.rect(40, hTop, 515, 20).fill('#F0FDF4');
-                doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8.5);
-                doc.text('Date', 45, hTop + 6, { width: 72 });
-                doc.text('Bill / Order #', 120, hTop + 6, { width: 85 });
-                doc.text('Items Taken', 210, hTop + 6, { width: 210 });
-                doc.text('Mode', 425, hTop + 6, { width: 55 });
-                doc.text('Total', 485, hTop + 6, { width: 65, align: 'right' });
-                doc.y = hTop + 24;
-            };
-            drawHistHeader();
-            for (const ph of purchaseHistory) {
-                const itemsText = ph.itemsSummaryText || '-';
-                doc.font('Helvetica').fontSize(8);
-                const rowH = Math.max(17, doc.heightOfString(itemsText, { width: 210 }) + 5);
-                if (doc.y + rowH > 780) {
-                    doc.addPage();
-                    doc.y = 40;
-                    drawHistHeader();
-                }
-                const rowY = doc.y;
-                doc.fillColor('#1F2937').font('Helvetica').fontSize(8);
-                doc.text(new Date(ph.date).toLocaleDateString('en-IN'), 45, rowY, { width: 72 });
-                doc.font('Helvetica-Bold').text(String(ph.referenceNumber || '-'), 120, rowY, { width: 85 });
-                doc.font('Helvetica').text(itemsText, 210, rowY, { width: 210 });
-                doc.text(String(ph.paymentMethod || '-'), 425, rowY, { width: 55 });
-                doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(ph.totalAmount || 0).toFixed(2)}`, 485, rowY, { width: 65, align: 'right' });
-                doc.y = rowY + rowH;
-            }
-            doc.moveDown(0.8);
-        }
-
-        ensureSpace(70);
-        doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(11).text('Accounting Ledger (Debit / Credit)', 40, doc.y);
-        doc.moveDown(0.3);
-        const drawLedgerHeader = () => {
-            const topY = doc.y;
-            doc.rect(40, topY, 515, 22).fill('#F0FDF4');
-            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8.5);
-            doc.text('Date', 45, topY + 6, { width: 72 });
-            doc.text('Type', 120, topY + 6, { width: 72 });
-            doc.text('Note & Items', 196, topY + 6, { width: 174 });
-            doc.text('Debit', 372, topY + 6, { width: 58, align: 'right' });
-            doc.text('Credit', 432, topY + 6, { width: 58, align: 'right' });
-            doc.text('Balance', 492, topY + 6, { width: 58, align: 'right' });
-            doc.y = topY + 26;
-        };
-        drawLedgerHeader();
-        for (const entry of params.entries) {
-            const noteText = entry.itemsSummaryText ? `${entry.note || ''} — ${entry.itemsSummaryText}` : (entry.note || entry.referenceType || '-');
-            doc.font('Helvetica').fontSize(8);
-            const rowH = Math.max(17, doc.heightOfString(noteText, { width: 174 }) + 5);
-            if (doc.y + rowH > 780) {
-                doc.addPage();
-                doc.y = 40;
-                drawLedgerHeader();
-            }
-            const y = doc.y;
-            doc.fillColor('#1F2937').font('Helvetica').fontSize(8);
-            doc.text(new Date(entry.createdAt).toLocaleDateString('en-IN'), 45, y, { width: 72 });
-            doc.text(entry.entryType, 120, y, { width: 72 });
-            doc.text(noteText, 196, y, { width: 174 });
-            doc.text(entry.debitAmount ? `Rs.${entry.debitAmount.toFixed(2)}` : '-', 372, y, { width: 58, align: 'right' });
-            doc.text(entry.creditAmount ? `Rs.${entry.creditAmount.toFixed(2)}` : '-', 432, y, { width: 58, align: 'right' });
-            const bal = Number(entry.balanceAfter || 0);
-            doc.text(`Rs.${Math.abs(bal).toFixed(2)}${bal < 0 ? ' Adv' : bal > 0 ? ' Due' : ''}`, 492, y, { width: 58, align: 'right' });
-            doc.y = y + rowH;
-        }
         doc.end();
     });
 }
@@ -608,6 +573,156 @@ function buildMilkCollectionReportPdfBuffer(params) {
             doc.text(`Rs.${totalAmount.toFixed(2)}`, cols[9].x + 2, totY + 6, { width: cols[9].w - 4, align: 'right' });
             doc.text(`Rs.${totalPaid.toFixed(2)}`, cols[10].x + 2, totY + 6, { width: cols[10].w - 4, align: 'right' });
             doc.text(`Due: Rs.${pendingDue.toFixed(2)}`, cols[11].x + 2, totY + 6, { width: cols[11].w - 4, align: 'left' });
+        }
+
+        doc.end();
+    });
+}
+function buildFarmerMilkSummaryReportPdfBuffer(params) {
+    return new Promise((resolve, reject) => {
+        const doc = new pdfkit_1.default({ size: 'A4', layout: 'landscape', margin: 28 });
+        const chunks = [];
+        doc.on('data', (c) => chunks.push(c));
+        doc.on('end', () => resolve(Buffer.concat(chunks)));
+        doc.on('error', reject);
+
+        const rows = Array.isArray(params.farmerSummaries) ? params.farmerSummaries : [];
+        const totalFarmers = rows.length;
+        const totalLitres = rows.reduce((s, r) => s + Number(r.totalLitres || 0), 0);
+        const totalAmount = rows.reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+        const totalPaid = rows.reduce((s, r) => s + Number(r.totalPaid || 0), 0);
+        const netBalance = Number((totalAmount - totalPaid).toFixed(2));
+        const avgFat = totalLitres > 0
+            ? rows.reduce((s, r) => s + Number(r.fatWeighted || 0), 0) / totalLitres
+            : 0;
+        const avgSnf = totalLitres > 0
+            ? rows.reduce((s, r) => s + Number(r.snfWeighted || 0), 0) / totalLitres
+            : 0;
+        const totalEntries = rows.reduce((s, r) => s + Number(r.entriesCount || 0), 0);
+
+        const orgTitle = String(params.orgName || 'SUDDHANTA DAIRY').toUpperCase();
+        const periodLabel = params.periodLabel || 'All Recorded Dates';
+
+        doc.fillColor('#166534').font('Helvetica-Bold').fontSize(15).text(`${orgTitle} — FARMER-WISE MILK SUMMARY REPORT`, 28, 28);
+        doc.fillColor('#475569').font('Helvetica').fontSize(8.5).text(
+            `${params.locationName ? `Center: ${params.locationName}  |  ` : ''}Period: ${periodLabel}  |  Sorted by Farmer ID  |  Generated: ${new Date().toLocaleString('en-IN')}`,
+            28,
+            47
+        );
+
+        // Summary Strip
+        const boxY = 63;
+        const boxW = 109;
+        const boxGap = 4;
+        const summaryCards = [
+            { label: 'TOTAL FARMERS', value: `${totalFarmers} (${totalEntries} ent)` },
+            { label: 'TOTAL MILK', value: `${totalLitres.toFixed(2)} L` },
+            { label: 'AVG. FAT', value: `${avgFat.toFixed(2)}%` },
+            { label: 'AVG. SNF', value: `${avgSnf.toFixed(2)}%` },
+            { label: 'TOTAL AMOUNT', value: `Rs.${totalAmount.toFixed(2)}` },
+            { label: 'TOTAL PAID', value: `Rs.${totalPaid.toFixed(2)}` },
+            {
+                label: netBalance < 0 ? 'NET ADVANCE' : 'NET DUE',
+                value: `Rs.${Math.abs(netBalance).toFixed(2)}`,
+            },
+        ];
+        summaryCards.forEach((card, i) => {
+            const x = 28 + i * (boxW + boxGap);
+            doc.rect(x, boxY, boxW, 34).fill('#F0FDF4').strokeColor('#BBF7D0').lineWidth(0.5).stroke();
+            doc.fillColor('#64748B').font('Helvetica-Bold').fontSize(6.5).text(card.label, x + 5, boxY + 6, { width: boxW - 10 });
+            doc.fillColor(i === 6 && netBalance > 0 ? '#B91C1C' : '#14532D').font('Helvetica-Bold').fontSize(9.5).text(card.value, x + 5, boxY + 17, { width: boxW - 10 });
+        });
+
+        doc.y = boxY + 44;
+
+        const cols = [
+            { label: 'Farmer ID', x: 28, w: 66, align: 'left' },
+            { label: 'Farmer Name', x: 96, w: 148, align: 'left' },
+            { label: 'Mobile', x: 246, w: 80, align: 'left' },
+            { label: 'Entries', x: 328, w: 48, align: 'right' },
+            { label: 'Total Milk (L)', x: 378, w: 72, align: 'right' },
+            { label: 'Avg Fat %', x: 452, w: 54, align: 'right' },
+            { label: 'Avg SNF %', x: 508, w: 54, align: 'right' },
+            { label: 'Total Amount', x: 564, w: 82, align: 'right' },
+            { label: 'Total Paid', x: 648, w: 80, align: 'right' },
+            { label: 'Due / Advance', x: 730, w: 84, align: 'right' },
+        ];
+
+        const drawHeader = () => {
+            const top = doc.y;
+            doc.rect(28, top, 786, 20).fill('#14532D');
+            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.5);
+            for (const c of cols) {
+                doc.text(c.label, c.x + 2, top + 6, { width: c.w - 4, align: c.align });
+            }
+            doc.y = top + 23;
+        };
+
+        drawHeader();
+
+        if (!rows.length) {
+            doc.fillColor('#64748B').font('Helvetica').fontSize(9.5).text('No farmer milk records found for the selected date range.', 28, doc.y + 12, { width: 786, align: 'center' });
+        }
+        else {
+            for (let i = 0; i < rows.length; i += 1) {
+                const r = rows[i];
+                const farmerName = String(r.name || '-');
+                doc.font('Helvetica').fontSize(8);
+                const nameH = doc.heightOfString(farmerName, { width: cols[1].w - 4 });
+                const rowH = Math.max(18, nameH + 6);
+
+                if (doc.y + rowH > 545) {
+                    doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+                    doc.y = 28;
+                    drawHeader();
+                }
+
+                const y = doc.y;
+                if (i % 2 === 1) {
+                    doc.rect(28, y - 2, 786, rowH).fill('#F8FAFC');
+                }
+                const bal = Number((Number(r.totalAmount || 0) - Number(r.totalPaid || 0)).toFixed(2));
+                const balLabel = bal < -0.009
+                    ? `Rs.${Math.abs(bal).toFixed(2)} Adv`
+                    : bal > 0.009
+                        ? `Rs.${bal.toFixed(2)} Due`
+                        : 'Rs.0.00';
+
+                doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(7.8).text(String(r.farmerCode || '-'), cols[0].x + 2, y, { width: cols[0].w - 4, align: 'left' });
+                doc.fillColor('#1F2937').font('Helvetica-Bold').text(farmerName, cols[1].x + 2, y, { width: cols[1].w - 4, align: 'left' });
+                doc.font('Helvetica').fontSize(7.5).text(String(r.phone || '-'), cols[2].x + 2, y, { width: cols[2].w - 4, align: 'left' });
+                doc.text(String(r.entriesCount || 0), cols[3].x + 2, y, { width: cols[3].w - 4, align: 'right' });
+                doc.font('Helvetica-Bold').text(Number(r.totalLitres || 0).toFixed(2), cols[4].x + 2, y, { width: cols[4].w - 4, align: 'right' });
+                doc.font('Helvetica').text(`${Number(r.avgFat || 0).toFixed(2)}%`, cols[5].x + 2, y, { width: cols[5].w - 4, align: 'right' });
+                doc.text(`${Number(r.avgSnf || 0).toFixed(2)}%`, cols[6].x + 2, y, { width: cols[6].w - 4, align: 'right' });
+                doc.font('Helvetica-Bold').fillColor('#166534').text(`Rs.${Number(r.totalAmount || 0).toFixed(2)}`, cols[7].x + 2, y, { width: cols[7].w - 4, align: 'right' });
+                doc.font('Helvetica').fillColor('#1F2937').text(`Rs.${Number(r.totalPaid || 0).toFixed(2)}`, cols[8].x + 2, y, { width: cols[8].w - 4, align: 'right' });
+                doc.font('Helvetica-Bold').fillColor(bal > 0.009 ? '#B91C1C' : bal < -0.009 ? '#B45309' : '#166534').text(balLabel, cols[9].x + 2, y, { width: cols[9].w - 4, align: 'right' });
+                doc.y = y + rowH;
+            }
+
+            if (doc.y + 24 > 560) {
+                doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+                doc.y = 28;
+            }
+            const totY = doc.y + 2;
+            doc.rect(28, totY, 786, 21).fill('#DCFCE7');
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(7.8);
+            doc.text(`GRAND TOTAL (${totalFarmers} Farmers)`, cols[0].x + 2, totY + 6, { width: 290 });
+            doc.text(String(totalEntries), cols[3].x + 2, totY + 6, { width: cols[3].w - 4, align: 'right' });
+            doc.text(totalLitres.toFixed(2), cols[4].x + 2, totY + 6, { width: cols[4].w - 4, align: 'right' });
+            doc.text(`${avgFat.toFixed(2)}%`, cols[5].x + 2, totY + 6, { width: cols[5].w - 4, align: 'right' });
+            doc.text(`${avgSnf.toFixed(2)}%`, cols[6].x + 2, totY + 6, { width: cols[6].w - 4, align: 'right' });
+            doc.text(`Rs.${totalAmount.toFixed(2)}`, cols[7].x + 2, totY + 6, { width: cols[7].w - 4, align: 'right' });
+            doc.text(`Rs.${totalPaid.toFixed(2)}`, cols[8].x + 2, totY + 6, { width: cols[8].w - 4, align: 'right' });
+            doc.text(
+                netBalance < -0.009
+                    ? `Rs.${Math.abs(netBalance).toFixed(2)} Adv`
+                    : `Rs.${netBalance.toFixed(2)} Due`,
+                cols[9].x + 2,
+                totY + 6,
+                { width: cols[9].w - 4, align: 'right' }
+            );
         }
 
         doc.end();
