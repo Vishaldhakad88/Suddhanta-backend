@@ -9,6 +9,7 @@ exports.createShopCustomer = createShopCustomer;
 exports.getCustomerLedger = getCustomerLedger;
 exports.collectCustomerPayment = collectCustomerPayment;
 exports.downloadLedgerPdf = downloadLedgerPdf;
+exports.downloadAllCustomersLedgerPdf = downloadAllCustomersLedgerPdf;
 exports.deleteCustomerLedgerEntry = deleteCustomerLedgerEntry;
 exports.deleteShopCustomer = deleteShopCustomer;
 exports.getMyAddresses = getMyAddresses;
@@ -661,6 +662,131 @@ async function downloadLedgerPdf(req, res, next) {
         const safePhone = String(customer.phone || customer._id).replace(/[^a-zA-Z0-9._-]/g, '-');
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="ledger-${safePhone}.pdf"`);
+        return res.send(pdf);
+    }
+    catch (err) {
+        next(err);
+    }
+}
+async function downloadAllCustomersLedgerPdf(req, res, next) {
+    try {
+        const isPlantRole = req.user.role === constants_1.ROLES.PLANT_ADMIN || req.user.role === constants_1.ROLES.PLANT_STAFF;
+        const isShopRole = req.user.role === constants_1.ROLES.SHOP_ADMIN || req.user.role === constants_1.ROLES.SHOP_STAFF;
+        const plantId = isPlantRole ? req.scope.plantId : (req.query.plantId || null);
+        const shopId = isShopRole ? req.scope.shopId : (req.query.shopId || null);
+        const filter = { organizationId: req.scope.organizationId, isActive: { $ne: false } };
+        if (isPlantRole) {
+            filter['plantAccounts.plantId'] = req.scope.plantId;
+        }
+        else if (isShopRole) {
+            filter['shopAccounts.shopId'] = req.scope.shopId;
+        }
+        else if (plantId) {
+            filter['plantAccounts.plantId'] = plantId;
+        }
+        else if (shopId) {
+            filter['shopAccounts.shopId'] = shopId;
+        }
+        if (req.query.search) {
+            const rx = new RegExp((0, apiResponse_1.escapeRegex)(String(req.query.search).trim()), 'i');
+            filter.$and = [{ $or: [{ name: rx }, { phone: rx }, { email: rx }] }];
+        }
+        const startDate = req.query.startDate ? String(req.query.startDate).slice(0, 10) : '';
+        const endDate = req.query.endDate ? String(req.query.endDate).slice(0, 10) : '';
+        const ledgerDateFilter = {};
+        if (startDate) {
+            const s = new Date(`${startDate}T00:00:00.000+05:30`);
+            if (!Number.isNaN(s.getTime()))
+                ledgerDateFilter.$gte = s;
+        }
+        if (endDate) {
+            const e = new Date(`${endDate}T23:59:59.999+05:30`);
+            if (!Number.isNaN(e.getTime()))
+                ledgerDateFilter.$lte = e;
+        }
+        const ledgerFilter = {
+            organizationId: req.scope.organizationId,
+            ...(Object.keys(ledgerDateFilter).length > 0 ? { createdAt: ledgerDateFilter } : {}),
+        };
+        if (plantId) {
+            ledgerFilter.plantId = new mongoose_1.default.Types.ObjectId(String(plantId));
+        }
+        else if (shopId) {
+            ledgerFilter.shopId = new mongoose_1.default.Types.ObjectId(String(shopId));
+        }
+        const [customers, ledgerAgg, orgDoc, locDoc] = await Promise.all([
+            models_1.Customer.find(filter).sort({ name: 1 }).lean(),
+            models_1.CustomerLedger.aggregate([
+                { $match: ledgerFilter },
+                {
+                    $group: {
+                        _id: '$customerId',
+                        totalPurchase: {
+                            $sum: {
+                                $cond: [
+                                    { $in: ['$entryType', ['SALE_CREDIT', 'OPENING']] },
+                                    '$debitAmount',
+                                    0,
+                                ],
+                            },
+                        },
+                        totalPaid: {
+                            $sum: {
+                                $cond: [{ $eq: ['$entryType', 'PAYMENT'] }, '$creditAmount', 0],
+                            },
+                        },
+                    },
+                },
+            ]),
+            models_1.Organization.findById(req.scope.organizationId).select('name').lean().catch(() => null),
+            plantId
+                ? models_1.Plant.findById(plantId).select('name').lean().catch(() => null)
+                : shopId
+                    ? models_1.Shop.findById(shopId).select('name').lean().catch(() => null)
+                    : Promise.resolve(null),
+        ]);
+        const statsMap = new Map(ledgerAgg.map((r) => [String(r._id), r]));
+        const rows = customers
+            .map((c) => {
+                const plantAcc = plantId
+                    ? (c.plantAccounts || []).find((a) => String(a.plantId) === String(plantId))
+                    : null;
+                const shopAcc = !plantId && shopId
+                    ? (c.shopAccounts || []).find((a) => String(a.shopId) === String(shopId))
+                    : null;
+                const activeAcc = plantAcc || shopAcc;
+                const outstanding = (plantId || shopId)
+                    ? Number(activeAcc?.currentOutstanding || 0)
+                    : [...(c.shopAccounts || []), ...(c.plantAccounts || [])].reduce((s, a) => s + Number(a.currentOutstanding || 0), 0);
+                const creditLimit = activeAcc
+                    ? Number(activeAcc.creditLimit || 0)
+                    : Number(c.shopAccounts?.[0]?.creditLimit || c.plantAccounts?.[0]?.creditLimit || 5000);
+                const st = statsMap.get(String(c._id));
+                return {
+                    name: c.name,
+                    phone: c.phone,
+                    creditLimit,
+                    totalPurchase: Number((st?.totalPurchase || 0).toFixed(2)),
+                    totalPaid: Number((st?.totalPaid || 0).toFixed(2)),
+                    outstanding: Number(outstanding.toFixed(2)),
+                };
+            })
+            .sort((a, b) => {
+                if (b.outstanding !== a.outstanding)
+                    return b.outstanding - a.outstanding;
+                return String(a.name || '').localeCompare(String(b.name || ''));
+            });
+        const periodLabel = startDate || endDate
+            ? `${startDate || 'Start'} to ${endDate || 'Today'}`
+            : 'All Recorded Dates';
+        const pdf = await (0, pdfGenerator_1.buildAllCustomersLedgerPdfBuffer)({
+            orgName: orgDoc?.name ? String(orgDoc.name).toUpperCase() : 'SUDDHANTA DAIRY',
+            locationName: locDoc?.name || (plantId ? 'Plant' : shopId ? 'Shop' : 'All Locations'),
+            periodLabel,
+            customers: rows,
+        });
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', 'attachment; filename="all-customers-ledger.pdf"');
         return res.send(pdf);
     }
     catch (err) {

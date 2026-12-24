@@ -9,6 +9,7 @@ exports.buildLedgerStatementPdfBuffer = buildLedgerStatementPdfBuffer;
 exports.buildFarmerLedgerPdfBuffer = buildFarmerLedgerPdfBuffer;
 exports.buildMilkCollectionReportPdfBuffer = buildMilkCollectionReportPdfBuffer;
 exports.buildFarmerMilkSummaryReportPdfBuffer = buildFarmerMilkSummaryReportPdfBuffer;
+exports.buildAllCustomersLedgerPdfBuffer = buildAllCustomersLedgerPdfBuffer;
 const pdfkit_1 = __importDefault(require("pdfkit"));
 const qrcode_1 = __importDefault(require("qrcode"));
 async function generateUpiQrDataUrl(params) {
@@ -723,6 +724,133 @@ function buildFarmerMilkSummaryReportPdfBuffer(params) {
                 totY + 6,
                 { width: cols[9].w - 4, align: 'right' }
             );
+        }
+
+        doc.end();
+    });
+}
+function buildAllCustomersLedgerPdfBuffer(params) {
+    return new Promise((resolve, reject) => {
+        const doc = new pdfkit_1.default({ size: 'A4', layout: 'landscape', margin: 28 });
+        const chunks = [];
+        doc.on('data', (c) => chunks.push(c));
+        doc.on('end', () => resolve(Buffer.concat(chunks)));
+        doc.on('error', reject);
+
+        const rows = Array.isArray(params.customers) ? params.customers : [];
+        const totalCustomers = rows.length;
+        const totalDue = rows.reduce((s, r) => s + Math.max(0, Number(r.outstanding || 0)), 0);
+        const totalAdvance = rows.reduce((s, r) => s + Math.max(0, -Number(r.outstanding || 0)), 0);
+        const totalPurchaseAll = rows.reduce((s, r) => s + Number(r.totalPurchase || 0), 0);
+        const totalPaidAll = rows.reduce((s, r) => s + Number(r.totalPaid || 0), 0);
+        const netBalance = Number((totalDue - totalAdvance).toFixed(2));
+
+        const orgTitle = String(params.orgName || 'SUDDHANTA DAIRY').toUpperCase();
+        doc.fillColor('#166534').font('Helvetica-Bold').fontSize(15).text(`${orgTitle} — ALL CUSTOMERS LEDGER SUMMARY`, 28, 28);
+        doc.fillColor('#475569').font('Helvetica').fontSize(8.5).text(
+            `${params.locationName ? `Center: ${params.locationName}  |  ` : ''}${params.periodLabel ? `Period: ${params.periodLabel}  |  ` : ''}Total Customers: ${totalCustomers}  |  Generated: ${new Date().toLocaleString('en-IN')}`,
+            28,
+            47
+        );
+
+        const boxY = 63;
+        const boxW = 152;
+        const boxGap = 6;
+        const cards = [
+            { label: 'TOTAL CUSTOMERS', value: String(totalCustomers) },
+            { label: 'TOTAL PURCHASES', value: `Rs.${totalPurchaseAll.toFixed(2)}` },
+            { label: 'TOTAL PAID / ADV', value: `Rs.${totalPaidAll.toFixed(2)}` },
+            { label: 'TOTAL PENDING DUE', value: `Rs.${totalDue.toFixed(2)}` },
+            { label: 'TOTAL ADVANCE HELD', value: `Rs.${totalAdvance.toFixed(2)}` },
+        ];
+        cards.forEach((card, i) => {
+            const x = 28 + i * (boxW + boxGap);
+            doc.rect(x, boxY, boxW, 34).fill('#F0FDF4').strokeColor('#BBF7D0').lineWidth(0.5).stroke();
+            doc.fillColor('#64748B').font('Helvetica-Bold').fontSize(6.5).text(card.label, x + 6, boxY + 6, { width: boxW - 12 });
+            doc.fillColor(i === 3 && totalDue > 0 ? '#B91C1C' : '#14532D').font('Helvetica-Bold').fontSize(10).text(card.value, x + 6, boxY + 17, { width: boxW - 12 });
+        });
+
+        doc.y = boxY + 44;
+
+        const cols = [
+            { label: '#', x: 28, w: 34, align: 'left' },
+            { label: 'Customer Name', x: 64, w: 178, align: 'left' },
+            { label: 'Mobile', x: 244, w: 90, align: 'left' },
+            { label: 'Credit Limit', x: 336, w: 80, align: 'right' },
+            { label: 'Total Purchases', x: 418, w: 94, align: 'right' },
+            { label: 'Total Paid / Adv', x: 514, w: 94, align: 'right' },
+            { label: 'Balance (Due / Adv)', x: 610, w: 120, align: 'right' },
+            { label: 'Status', x: 732, w: 82, align: 'center' },
+        ];
+
+        const drawHeader = () => {
+            const top = doc.y;
+            doc.rect(28, top, 786, 20).fill('#14532D');
+            doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.8);
+            for (const c of cols) {
+                doc.text(c.label, c.x + 2, top + 6, { width: c.w - 4, align: c.align });
+            }
+            doc.y = top + 23;
+        };
+
+        drawHeader();
+
+        if (!rows.length) {
+            doc.fillColor('#64748B').font('Helvetica').fontSize(9.5).text('No customers found.', 28, doc.y + 14, { width: 786, align: 'center' });
+        }
+        else {
+            for (let i = 0; i < rows.length; i += 1) {
+                const r = rows[i];
+                const nameText = String(r.name || '-');
+                doc.font('Helvetica').fontSize(8);
+                const rowH = Math.max(18, doc.heightOfString(nameText, { width: cols[1].w - 4 }) + 6);
+                if (doc.y + rowH > 545) {
+                    doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+                    doc.y = 28;
+                    drawHeader();
+                }
+                const y = doc.y;
+                if (i % 2 === 1) {
+                    doc.rect(28, y - 2, 786, rowH).fill('#F8FAFC');
+                }
+                const bal = Number(r.outstanding || 0);
+                const balText = bal < -0.009
+                    ? `Rs.${Math.abs(bal).toFixed(2)} Adv`
+                    : bal > 0.009
+                        ? `Rs.${bal.toFixed(2)} Due`
+                        : 'Rs.0.00';
+                const statusText = bal < -0.009 ? 'ADVANCE' : bal > 0.009 ? 'DUE' : 'CLEAR';
+
+                doc.fillColor('#64748B').font('Helvetica').fontSize(7.5).text(String(i + 1), cols[0].x + 2, y, { width: cols[0].w - 4, align: 'left' });
+                doc.fillColor('#1F2937').font('Helvetica-Bold').fontSize(8).text(nameText, cols[1].x + 2, y, { width: cols[1].w - 4, align: 'left' });
+                doc.font('Helvetica').fontSize(7.8).text(String(r.phone || '-'), cols[2].x + 2, y, { width: cols[2].w - 4, align: 'left' });
+                doc.text(`Rs.${Number(r.creditLimit || 0).toFixed(2)}`, cols[3].x + 2, y, { width: cols[3].w - 4, align: 'right' });
+                doc.text(`Rs.${Number(r.totalPurchase || 0).toFixed(2)}`, cols[4].x + 2, y, { width: cols[4].w - 4, align: 'right' });
+                doc.fillColor('#166534').text(`Rs.${Number(r.totalPaid || 0).toFixed(2)}`, cols[5].x + 2, y, { width: cols[5].w - 4, align: 'right' });
+                doc.font('Helvetica-Bold').fillColor(bal > 0.009 ? '#B91C1C' : bal < -0.009 ? '#B45309' : '#166534').text(balText, cols[6].x + 2, y, { width: cols[6].w - 4, align: 'right' });
+                doc.fontSize(7.2).text(statusText, cols[7].x + 2, y, { width: cols[7].w - 4, align: 'center' });
+                doc.y = y + rowH;
+            }
+
+            if (doc.y + 24 > 560) {
+                doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+                doc.y = 28;
+            }
+            const totY = doc.y + 2;
+            doc.rect(28, totY, 786, 21).fill('#DCFCE7');
+            doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(8);
+            doc.text(`GRAND TOTAL (${totalCustomers} Customers)`, cols[0].x + 2, totY + 6, { width: 320 });
+            doc.text(`Rs.${totalPurchaseAll.toFixed(2)}`, cols[4].x + 2, totY + 6, { width: cols[4].w - 4, align: 'right' });
+            doc.text(`Rs.${totalPaidAll.toFixed(2)}`, cols[5].x + 2, totY + 6, { width: cols[5].w - 4, align: 'right' });
+            doc.text(
+                netBalance < -0.009
+                    ? `Rs.${Math.abs(netBalance).toFixed(2)} Adv`
+                    : `Rs.${netBalance.toFixed(2)} Due`,
+                cols[6].x + 2,
+                totY + 6,
+                { width: cols[6].w - 4, align: 'right' }
+            );
+            doc.text(`Due: ${totalDue.toFixed(0)}`, cols[7].x + 2, totY + 6, { width: cols[7].w - 4, align: 'center' });
         }
 
         doc.end();

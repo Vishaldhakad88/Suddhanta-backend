@@ -14,6 +14,7 @@ router.delete('/me/addresses/:id', (0, auth_1.authorizeRoles)(constants_1.ROLES.
 router.get('/me/payments', (0, auth_1.authorizeRoles)(constants_1.ROLES.CUSTOMER), customerController_1.getMyPayments);
 // Shop / Plant / Super Admin customer & monthly ledger routes
 router.get('/', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), customerController_1.listCustomers);
+router.get('/ledger/pdf', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), customerController_1.downloadAllCustomersLedgerPdf);
 router.post('/', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), (0, validate_1.validateBody)(customerController_1.createCustomerSchema), customerController_1.createShopCustomer);
 router.get('/:id/ledger', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), customerController_1.getCustomerLedger);
 router.get('/:id/ledger/pdf', (0, auth_1.authorizeRoles)(constants_1.ROLES.SUPER_ADMIN, constants_1.ROLES.SHOP_ADMIN, constants_1.ROLES.SHOP_STAFF, constants_1.ROLES.PLANT_ADMIN, constants_1.ROLES.PLANT_STAFF), customerController_1.downloadLedgerPdf);
